@@ -175,6 +175,44 @@ impl IdlePolicy for SpinIdle {
 }
 
 // ---------------------------------------------------------------------------
+// YieldIdle
+// ---------------------------------------------------------------------------
+
+/// Never sleeps, but yields the base thread after every empty round
+/// ([`SpinIdle`] yields every 64), and runs the duties every 64 rounds.
+/// For processes with more busy OS threads than CPUs: an idle worker hands
+/// its CPU over at once to the other threads it waits for (a communication
+/// progress thread, say), yet a wake-up still costs no system call.
+#[derive(Default)]
+pub struct YieldIdle;
+
+impl IdlePolicy for YieldIdle {
+    type Episode = u32;
+
+    #[inline(always)]
+    fn new_work(&self) {}
+
+    #[inline(always)]
+    fn work_found<C: IdleContext>(&self, ep: &mut u32, _cx: &C) {
+        *ep = 0;
+    }
+
+    #[inline(always)]
+    fn no_work_found<C: IdleContext>(&self, ep: &mut u32, cx: &C) {
+        if !cx.retry() {
+            *ep += 1;
+            if *ep & 0x3F == 0 {
+                cx.run_duties();
+            }
+            cx.yield_now();
+        }
+    }
+
+    #[inline(always)]
+    fn shutdown<D: IdleDuties>(&self) {}
+}
+
+// ---------------------------------------------------------------------------
 // ParkIdle
 // ---------------------------------------------------------------------------
 
