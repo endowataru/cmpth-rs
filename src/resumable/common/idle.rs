@@ -189,6 +189,8 @@ pub struct YieldIdle;
 impl IdlePolicy for YieldIdle {
     type Episode = u32;
 
+    const YIELDS_BASE: bool = true;
+
     #[inline(always)]
     fn new_work(&self) {}
 
