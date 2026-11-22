@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 but this crate is **experimental**: the API may change between releases
 without a deprecation cycle (see README "Status").
 
+## [Unreleased]
+
+### Added
+
+- **`YieldIdle`**, an idle policy that yields the base thread after every
+  empty round (`SpinIdle` yields every 64) and never sleeps, for processes
+  with more busy OS threads than CPUs; `YieldDualTaskSystem` is
+  `DefaultDualTaskSystem` with it.
+
 ## [0.5.0] - 2026-11-15
 
 A system is now composed from more axes, each a trait with a default:
