@@ -130,4 +130,12 @@ pub trait IdlePolicy: Default + Send + Sync + 'static {
 
     /// Told the pool's worker count once, when the pool is built.
     fn set_workers(&self, _n: usize) {}
+
+    /// Whether a task's `yield_now` also yields the base thread, after the
+    /// worker's other ready tasks had their turn.  `false` by default: a
+    /// yield costs no system call.  A policy for more busy OS threads than
+    /// CPUs ([`YieldIdle`](crate::YieldIdle)) says `true`, so that a task
+    /// polling for something another OS thread of the process produces (a
+    /// communication progress thread, say) hands that thread its CPU.
+    const YIELDS_BASE: bool = false;
 }
