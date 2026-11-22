@@ -266,6 +266,15 @@ where
         let dest = state2.dest_cont.take()
             .expect("cmpth: scheduler loop finished before the initializer's Drop populated dest_cont");
 
+        // This frame never returns (the switch below abandons its stack),
+        // so nothing it owns is ever dropped unless it is dropped here: the
+        // two `Arc`s would keep the whole scheduler (workers, task pools,
+        // their stacks) alive forever, leaking it on every init/drop.
+        // `StackfulInit` still holds its own references, so neither is the
+        // last one and `wk` stays valid.
+        drop(shared3);
+        drop(state2);
+
         // Abandon the loop's own context and switch into the parked
         // teardown continuation — mirrors C++ `on_fork_root`'s
         // `exit_to_cont`/`on_root_exit`: free the loop's own (now
