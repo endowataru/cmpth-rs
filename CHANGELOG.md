@@ -15,6 +15,20 @@ without a deprecation cycle (see README "Status").
   with more busy OS threads than CPUs; `YieldDualTaskSystem` is
   `DefaultDualTaskSystem` with it.
 
+### Fixed
+
+- **`init()` leaked its pool.**  Dropping the guard never freed the
+  scheduler (workers, task pools and their stacks): the scheduler loop's
+  abandoned frame kept two references to it.
+
+### Performance
+
+- **A pool brought up and torn down around a short batch is cheap.**  A
+  dropped pool keeps up to 64 free task descriptors with their stacks, and
+  its scheduler-loop stack, for the next pool of the same type; a
+  one-worker `init()` + drop with four tasks inside fell from about 20 µs
+  to under 1 µs (`bench/examples/init_cost.rs`).
+
 ## [0.5.0] - 2026-11-15
 
 A system is now composed from more axes, each a trait with a default:

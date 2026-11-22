@@ -166,6 +166,62 @@ pub(crate) unsafe fn free_desc<D>(payload: *mut D) {
     unsafe { drop(Box::from_raw(Node::node_of(payload))) };
 }
 
+// ---------------------------------------------------------------------------
+// Recycling across pools
+// ---------------------------------------------------------------------------
+
+/// Free nodes kept when a descriptor pool is dropped, for the next pool of
+/// the same type and slot size, at most this many per kind.  A pool brought
+/// up for a short batch and torn down again (an OS thread that becomes a
+/// one-worker pool for a few tasks, then goes back to being a plain thread)
+/// would otherwise `mmap` a fresh guard-paged stack for every task of every
+/// batch, about 150 times the cost of a spawn in a long-lived pool.
+const RECYCLE_CAP: usize = 64;
+
+struct RecycledNodes {
+    pool: std::any::TypeId,
+    slot_size: usize,
+    nodes: Vec<usize>,
+}
+
+static RECYCLED: std::sync::Mutex<Vec<RecycledNodes>> = std::sync::Mutex::new(Vec::new());
+
+/// Keep up to [`RECYCLE_CAP`] of the dropped pool `P`'s free `nodes` for the
+/// next `P` with the same `slot_size`; free the rest with `free_one`.
+///
+/// Every node must be free (on no list of a live pool) and own its payload.
+fn recycle_nodes<P: 'static, N>(slot_size: usize, nodes: Vec<*mut N>, mut free_one: impl FnMut(*mut N)) {
+    let mut nodes = nodes.into_iter();
+    if let Ok(mut all) = RECYCLED.lock() {
+        let id = std::any::TypeId::of::<P>();
+        let i = match all.iter().position(|r| r.pool == id && r.slot_size == slot_size) {
+            Some(i) => i,
+            None => {
+                all.push(RecycledNodes { pool: id, slot_size, nodes: Vec::new() });
+                all.len() - 1
+            }
+        };
+        let kept = &mut all[i].nodes;
+        while kept.len() < RECYCLE_CAP {
+            match nodes.next() {
+                Some(n) => kept.push(n as usize),
+                None => break,
+            }
+        }
+    }
+    nodes.for_each(&mut free_one);
+}
+
+/// Take the nodes a dropped `P` with the same `slot_size` left behind.
+fn reuse_nodes<P: 'static, N>(slot_size: usize) -> Vec<*mut N> {
+    let Ok(mut all) = RECYCLED.lock() else { return Vec::new() };
+    let id = std::any::TypeId::of::<P>();
+    match all.iter_mut().find(|r| r.pool == id && r.slot_size == slot_size) {
+        Some(r) => std::mem::take(&mut r.nodes).into_iter().map(|n| n as *mut N).collect(),
+        None => Vec::new(),
+    }
+}
+
 #[inline]
 fn spin_lock(b: &AtomicBool) {
     loop {
@@ -348,9 +404,13 @@ unsafe impl<D: TaskDescAlloc, A: StackAlloc, const CAP: usize> Sync for SimplePo
 
 impl<D: TaskDescAlloc, A: StackAlloc, const CAP: usize> DescPool<D> for SimplePool<D, A, CAP> {
     fn new_pool(num_workers: usize, stack_size: usize) -> Self {
-        let lists = (0..num_workers)
+        let lists: Box<[UnsafeCell<Vec<*mut Node<D>>>]> = (0..num_workers)
             .map(|_| UnsafeCell::new(Vec::new()))
             .collect();
+        // a previous pool's free nodes go to worker 0, the one that runs
+        // first (alloc_wk is not used by this pool)
+        let reused = reuse_nodes::<Self, Node<D>>(stack_size);
+        unsafe { &mut *lists[0].get() }.extend(reused);
         SimplePool { stack_size, lists, _alloc: PhantomData }
     }
 
@@ -392,11 +452,10 @@ impl<D: TaskDescAlloc, A: StackAlloc, const CAP: usize> DescPool<D> for SimplePo
 
 impl<D: TaskDescAlloc, A: StackAlloc, const CAP: usize> Drop for SimplePool<D, A, CAP> {
     fn drop(&mut self) {
-        for cell in self.lists.iter() {
-            for &node in unsafe { &*cell.get() }.iter() {
-                unsafe { drop(Box::from_raw(node)) };
-            }
-        }
+        let nodes: Vec<_> = self.lists.iter().flat_map(|cell| unsafe { &*cell.get() }.iter().copied()).collect();
+        recycle_nodes::<Self, _>(self.stack_size, nodes, |node| unsafe {
+            drop(Box::from_raw(node));
+        });
     }
 }
 
@@ -502,7 +561,17 @@ unsafe impl<D: TaskDescAlloc, A: StackAlloc, const THRESHOLD: usize> Sync for Re
 impl<D: TaskDescAlloc, A: StackAlloc, const THRESHOLD: usize> DescPool<D> for ReturnPool<D, A, THRESHOLD> {
     fn new_pool(num_workers: usize, stack_size: usize) -> Self {
         assert!(THRESHOLD >= 1, "ReturnPool THRESHOLD must be >= 1");
-        let (workers, pro_arrays) = new_workers_and_pro_arrays(num_workers);
+        let (workers, pro_arrays) = new_workers_and_pro_arrays::<Node<D>>(num_workers);
+        // a previous pool's free nodes go to worker 0, the one that runs
+        // first; they come home to it from now on
+        let local = unsafe { &mut *workers[0].local.con_local.get() };
+        for node in reuse_nodes::<Self, Node<D>>(stack_size) {
+            unsafe {
+                (*node).alloc_wk.set(0);
+                (*node).next.set(*local);
+            }
+            *local = node;
+        }
         ReturnPool { stack_size, workers, pro_arrays, _alloc: PhantomData }
     }
 
@@ -538,7 +607,9 @@ impl<D: TaskDescAlloc, A: StackAlloc, const THRESHOLD: usize> DescPool<D> for Re
 
 impl<D: TaskDescAlloc, A: StackAlloc, const THRESHOLD: usize> Drop for ReturnPool<D, A, THRESHOLD> {
     fn drop(&mut self) {
-        drop_all_nodes(&self.workers, &self.pro_arrays, |node| unsafe {
+        let mut nodes = Vec::new();
+        drop_all_nodes(&self.workers, &self.pro_arrays, |node| nodes.push(node));
+        recycle_nodes::<Self, _>(self.stack_size, nodes, |node| unsafe {
             drop(Box::from_raw(node));
         });
     }

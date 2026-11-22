@@ -75,10 +75,11 @@ use crate::traits::system::stackful::{StackfulBuilder, StackfulInitSystem};
 use crate::resumable::common::desc::{HasExternalQueue, RunningTaskToken, SuspendedTaskToken, TaskDescAlloc};
 use crate::resumable::common::external_queue::ExternalQueue;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
+use crate::resumable::common::stack::StackAlloc;
 use crate::resumable::common::scheduler::{recursion_pool_threshold, worker_idle_loop, worker_loop, Scheduler};
 use crate::resumable::common::worker_core::PoolCore;
 use crate::resumable::common::system::WorkerSystem;
-use crate::resumable::common::stack::{StackAlloc as _, StackMem, UltStackMemory as _};
+use crate::resumable::common::stack::{StackMem, UltStackMemory as _};
 use crate::resumable::common::thread::{align_down, JoinHandle};
 use crate::resumable::common::worker::{LocalQueue, UltWorker, WorkerOps};
 use crate::resumable::stackful::desc::{HasCtx, StackfulTaskDesc};
@@ -144,6 +145,37 @@ where
     /// `Arc<Scheduler<S>>` with no cycle: by the time the scheduler itself
     /// could be dropped, this handle is already gone.
     service_handle: Option<JoinHandle<S, ()>>,
+}
+
+/// Scheduler-loop stacks of torn-down pools, at most one per stack
+/// allocator and size: a pool brought up and down around a short batch
+/// would otherwise `mmap` and `munmap` one per `init` (most of its cost).
+static SCHED_STACKS: std::sync::Mutex<Vec<(std::any::TypeId, usize, Box<dyn std::any::Any + Send>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn take_sched_stack<S: StackfulSchedulerSystem>(
+    stack_size: usize,
+) -> <S::StackAlloc as StackAlloc>::Mem {
+    let id = std::any::TypeId::of::<S::StackAlloc>();
+    if let Ok(mut v) = SCHED_STACKS.lock()
+        && let Some(i) = v.iter().position(|(t, n, _)| *t == id && *n == stack_size)
+        && let Ok(m) = v.swap_remove(i).2.downcast::<<S::StackAlloc as StackAlloc>::Mem>()
+    {
+        return *m;
+    }
+    S::StackAlloc::alloc_stack(stack_size)
+}
+
+fn keep_sched_stack<S: StackfulSchedulerSystem>(
+    stack_size: usize,
+    m: <S::StackAlloc as StackAlloc>::Mem,
+) {
+    let id = std::any::TypeId::of::<S::StackAlloc>();
+    if let Ok(mut v) = SCHED_STACKS.lock()
+        && !v.iter().any(|(t, n, _)| *t == id && *n == stack_size)
+    {
+        v.push((id, stack_size, Box::new(m)));
+    }
 }
 
 /// Standalone init: bring up `num_workers` workers, then return with the
@@ -225,7 +257,7 @@ where
     // `root_desc()`) never owns real stack storage of its own. Freed by
     // `Drop`ping it from the `exit_to_cont` callback below, once the loop
     // has switched off of it for good.
-    let sched_stack = S::StackAlloc::alloc_stack(stack_size);
+    let sched_stack = take_sched_stack::<S>(stack_size);
     let exec_top = align_down(sched_stack.stack_top() as usize, 16) as *mut u8;
     let root_desc_ptr = wk0.root_desc() as *const S::Desc as *mut S::Desc;
 
@@ -281,7 +313,7 @@ where
         // permanently abandoned) stack on the *destination* stack, since
         // nothing needs the old one anymore.
         wk.exit_to_cont(dest, move |_wk| {
-            drop(sched_stack);
+            keep_sched_stack::<S>(stack_size, sched_stack);
         });
     };
     // SAFETY: `root_desc_ptr` points at `wk0.root_desc()`, embedded by
