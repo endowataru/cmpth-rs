@@ -180,8 +180,8 @@ impl<M: ScopedConfig> StackfulBuilder<ScopedSystem<M>> for ScopedBuilder<M> {
 
     fn run<F, R>(self, f: F) -> R
     where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
+        F: FnOnce() -> R + Send,
+        R: Send,
     {
         sync_engine::run::<M, F, R>(self.num_workers.unwrap_or_else(crate::os::available_parallelism), f)
     }

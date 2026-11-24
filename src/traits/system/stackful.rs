@@ -114,10 +114,15 @@ pub trait StackfulBuilder<S: StackfulInitSystem>: Sized {
     /// reaching the guard's `Drop` while unwinding) and re-raised on the
     /// caller's own thread once teardown finishes normally — the same
     /// catch/re-raise shape `spawn`'s task boundary already uses.
+    ///
+    /// `f` runs on the caller's own stack and has finished before `run`
+    /// returns, so it may borrow from the caller and return a borrow (like
+    /// [`std::thread::scope`]). It must be `Send` because it can resume on
+    /// another worker's OS thread after a suspension.
     fn run<F, R>(self, f: F) -> R
     where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
+        F: FnOnce() -> R + Send,
+        R: Send,
     {
         let guard = self.init();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
