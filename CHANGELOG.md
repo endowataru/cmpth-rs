@@ -19,6 +19,12 @@ without a deprecation cycle (see README "Status").
   `YieldIdle` sets it, so on `YieldDualTaskSystem` a task polling for
   another OS thread of the process (a progress thread) gives it the CPU.
 
+### Changed
+
+- **`StackfulBuilder::run` no longer needs `'static`.**  `f` runs on the
+  caller's own stack and finishes before `run` returns, so it may borrow
+  from the caller and return a borrow; `F` and `R` only need `Send`.
+
 ### Fixed
 
 - **`init()` leaked its pool.**  Dropping the guard never freed the
