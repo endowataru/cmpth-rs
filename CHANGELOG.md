@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 but this crate is **experimental**: the API may change between releases
 without a deprecation cycle (see README "Status").
 
+## [Unreleased]
+
+### Changed
+
+- **`StackfulBuilder::run` no longer needs `'static`.**  `f` runs on the
+  caller's own stack and finishes before `run` returns, so it may borrow
+  from the caller and return a borrow; `F` and `R` only need `Send`.
+
 ## [0.5.0] - 2026-11-15
 
 A system is now composed from more axes, each a trait with a default:
