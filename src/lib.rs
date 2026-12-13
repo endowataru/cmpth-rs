@@ -44,7 +44,7 @@ pub use resumable::stackful::desc::{StackfulOnlyTaskDesc, StackfulTaskDesc};
 pub use resumable::stackless::desc::{AsyncTaskDesc, StacklessOnlyTaskDesc};
 pub use resumable::common::external_queue::{ExternalQueue, PollerUltQueue, StealPathQueue};
 pub use resumable::common::idle::{
-    CondvarWait, FixedCap, FutexWait, GoCap, HalfCap, IdlePolicy, ParkIdle, ParkWait, SearchCap, SearchIdle, SpinIdle,
+    CondvarWait, FixedCap, FutexWait, GoCap, HalfCap, IdlePolicy, ParkIdle, ParkWait, SearchCap, SearchIdle, SpinIdle, YieldIdle,
 };
 pub use resumable::common::lookup::{CurrentLookup, TlsCurrent};
 pub use resumable::common::steal::{RandomSteal, RandomSweepSteal, StealPolicy, SweepSteal};
@@ -123,6 +123,21 @@ impl_with_defaults! {
 /// ([`HalfCap`], Tokio's limit): faster to pick up work when
 /// parallelism is low, at more energy.
 pub type ParkHalfDualTaskSystem = UltDualSystem<ParkHalfDualMarker>;
+
+#[doc(hidden)]
+pub struct YieldDualMarker;
+
+worker_tls_anchor!(YieldDualMarker);
+
+impl_with_defaults! {
+    impl UltDualConfig for YieldDualMarker {
+        type Idle = YieldIdle;
+    }
+}
+
+/// [`DefaultDualTaskSystem`] whose idle workers yield their OS thread after
+/// every empty round ([`YieldIdle`]): for more busy threads than CPUs.
+pub type YieldDualTaskSystem = UltDualSystem<YieldDualMarker>;
 
 #[doc(hidden)]
 pub struct DefaultNestedDualMarker;

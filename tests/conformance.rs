@@ -79,6 +79,7 @@ fn standard_dual() {
     full::<cmpth::DefaultDualTaskSystem>();
     full::<cmpth::ParkDualTaskSystem>();
     full::<cmpth::ParkHalfDualTaskSystem>();
+    full::<cmpth::YieldDualTaskSystem>();
 }
 
 #[test]

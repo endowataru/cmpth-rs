@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 but this crate is **experimental**: the API may change between releases
 without a deprecation cycle (see README "Status").
 
+## [Unreleased]
+
+### Added
+
+- **`YieldIdle`**, an idle policy that yields the base thread after every
+  empty round (`SpinIdle` yields every 64) and never sleeps, for processes
+  with more busy OS threads than CPUs; `YieldDualTaskSystem` is
+  `DefaultDualTaskSystem` with it.
+- **`IdlePolicy::YIELDS_BASE`** (default `false`): a task's `yield_now`
+  also yields the base thread after the worker's other ready tasks ran.
+  `YieldIdle` sets it, so on `YieldDualTaskSystem` a task polling for
+  another OS thread of the process (a progress thread) gives it the CPU.
+
 ## [0.5.0] - 2026-11-15
 
 A system is now composed from more axes, each a trait with a default:

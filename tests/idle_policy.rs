@@ -189,3 +189,41 @@ suite!(park_condvar, ParkIdle<cmpth::CondvarWait>);
 suite!(search_go, SearchIdle);
 suite!(search_half, SearchIdle<HalfCap>);
 suite!(search_one, SearchIdle<FixedCap<1>>);
+
+/// With `YieldIdle` (`YIELDS_BASE`), a task polling with `yield_now` for
+/// a flag that a plain OS thread of the process sets hands that thread its
+/// CPU, and the flag arrives.  Every worker of the pool polls, so no
+/// worker is idle to yield for it.
+#[test]
+fn yield_now_yields_base_with_yield_idle() {
+    use cmpth::{
+        IdlePolicy, SpawnableStackfulTaskSystem, StackfulBuilder, StackfulInitSystem,
+        YieldDualTaskSystem, YieldIdle,
+    };
+    const { assert!(<YieldIdle as IdlePolicy>::YIELDS_BASE) };
+    const { assert!(!<cmpth::SpinIdle as IdlePolicy>::YIELDS_BASE) };
+    let n = cmpth::available_parallelism();
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&flag);
+    <YieldDualTaskSystem as StackfulInitSystem>::builder().workers(n).run(move || {
+        let setter = std::thread::spawn({
+            let f = Arc::clone(&f);
+            move || f.store(true, Ordering::Release)
+        });
+        let hs: Vec<_> = (0..n)
+            .map(|_| {
+                let f = Arc::clone(&f);
+                YieldDualTaskSystem::spawn(move || {
+                    while !f.load(Ordering::Acquire) {
+                        YieldDualTaskSystem::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        setter.join().unwrap();
+    });
+    assert!(flag.load(Ordering::Acquire));
+}
