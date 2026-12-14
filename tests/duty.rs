@@ -27,16 +27,17 @@ fn duties() {
     let polls = n.load(Ordering::Relaxed);
     assert!((20..=600).contains(&polls), "{polls} polls in 100 ms at 200 us");
 
-    // Touched more often than the period: the keeper stays out, but for a
-    // touch that comes late (a sleep of 20 us may take over 200 us).
-    let before = d.stats().keeper_polls;
+    // Touched more often than the period: `poll` does not run (the keeper
+    // still wakes, and finds the touch), but for a touch that comes late (a
+    // sleep of 20 us may take over 200 us).
+    let before = n.load(Ordering::Relaxed);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(50) {
         d.touch();
         std::thread::sleep(Duration::from_micros(20));
     }
-    let during = d.stats().keeper_polls - before;
-    assert!(during <= 25, "{during} keeper polls while touched (250 untouched)");
+    let during = n.load(Ordering::Relaxed) - before;
+    assert!(during <= 25, "{during} polls while touched (250 untouched)");
 
     // Dropped: never polled again.
     drop(d);
