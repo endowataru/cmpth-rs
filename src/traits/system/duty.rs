@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::traits::component::duty::{DutyPlace, DutyService};
+use crate::traits::component::duty::{DutyPlace, DutyService, PeriodicDuty, PeriodicToucher, PeriodicWaiter};
 
 /// A system's duty service: where code running on the system registers
 /// its duties, and which duties the system's idle workers run.
@@ -27,11 +27,14 @@ pub trait DutySystem: 'static {
     }
 }
 
-/// The duty handle of system `S`.
-pub type DutyOf<S> = <<S as DutySystem>::Duties as DutyService>::Duty;
+/// The periodic duty handle of system `S`.
+pub type DutyOf<S> = PeriodicDuty<<S as DutySystem>::Duties>;
 
 /// The toucher of a duty of system `S`.
-pub type DutyToucherOf<S> = <DutyOf<S> as crate::traits::component::duty::DutyLike>::Toucher;
+pub type DutyToucherOf<S> = PeriodicToucher<<S as DutySystem>::Duties>;
 
 /// A waiter of a duty of system `S`.
-pub type DutyWaiterOf<S> = <DutyOf<S> as crate::traits::component::duty::DutyLike>::Waiter;
+pub type DutyWaiterOf<S> = PeriodicWaiter<<S as DutySystem>::Duties>;
+
+/// The time of system `S`'s duty clock.
+pub type DutyTimeOf<S> = crate::traits::component::duty::TimeOf<<S as DutySystem>::Duties>;

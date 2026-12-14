@@ -21,6 +21,22 @@ without a deprecation cycle (see README "Status").
 
 ### Changed
 
+- **Duties name their next run.**  The core of `DutyService` is now
+  `register(first, place, poll)`: `poll(now)` does its step and returns
+  the next run as a `Due { from, by }` (an idle worker may run it from
+  `from`, someone must by `by`), or `None` until requested.
+  `DutyHandleLike::request` / `DutyRequesterLike::request` ask for a run
+  earlier and never delay one, so requests from several threads never
+  cancel each other.  Times are on the service's own clock
+  (`DutyService::Clock: DutyClock`; `DutyDomain::Clock: RegistryClock`,
+  `StdClock` for the provided domains), so a service may change clocks
+  behind the same calls.  Periods with backoff, waiters, deadlines and
+  touches are `PeriodicDuty`, built on the core; `DutyService::duty`,
+  `on_demand` and the `DutyLike` methods keep their meaning.  A touch no
+  longer keeps the keeper asleep: the run due before it finds the touch
+  and skips `poll`.  `DutyService::Duty` is replaced by `DutyOf<S>` =
+  `PeriodicDuty<S::Duties>`; `DutyRegistry::duty`/`on_demand` by
+  `DutyRegistry::register`.
 - **`StackfulBuilder::run` no longer needs `'static`.**  `f` runs on the
   caller's own stack and finishes before `run` returns, so it may borrow
   from the caller and return a borrow; `F` and `R` only need `Send`.
