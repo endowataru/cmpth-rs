@@ -16,7 +16,7 @@
 //!   poll; a serve touches only listed slots, and nothing polls while
 //!   nothing is posted.
 //!
-//! Unprompted serves run as a [`Duty`].
+//! Unprompted serves run as a [`PeriodicDuty`].
 
 use std::cell::{RefCell, UnsafeCell};
 use std::pin::Pin;
@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::resumable::common::duty::{Duty, GlobalDuties};
-use crate::traits::{DutyLike, DutyService};
+use crate::resumable::common::duty::GlobalDuties;
+use crate::traits::{DutyLike, DutyService, PeriodicDuty};
 use crate::traits::{PostConfig, PostOptions, PostConsumer, PostDelegator, Ticket};
 
 // ---------------------------------------------------------------------------
@@ -204,7 +204,7 @@ unsafe impl<T> Sync for SendPtr<T> {}
 pub struct SlotPostDelegator<C: PostConsumer> {
     producers: Producers,
     server: Server<C>,
-    duty: OnceLock<Duty>,
+    duty: OnceLock<PeriodicDuty<GlobalDuties>>,
 }
 
 // SAFETY: the consumer and the slots' server parts are touched only under
@@ -278,7 +278,7 @@ pub struct QueuePostDelegator<C: PostConsumer> {
     pending: AtomicPtr<Slot>,
     server: Server<C>,
     latency: std::time::Duration,
-    duty: OnceLock<Duty>,
+    duty: OnceLock<PeriodicDuty<GlobalDuties>>,
 }
 
 // SAFETY: as for `SlotPostDelegator`.
