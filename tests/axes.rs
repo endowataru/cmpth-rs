@@ -128,6 +128,7 @@ static PRIVATE: DutyRegistry = DutyRegistry::new(DutyOptions::DEFAULT);
 
 pub struct PrivateDuties;
 impl DutyDomain for PrivateDuties {
+    type Clock = cmpth::StdClock;
     fn registry() -> &'static DutyRegistry {
         &PRIVATE
     }
@@ -150,7 +151,7 @@ cmpth::impl_with_defaults! {
 }
 
 /// Idle workers of `S` for 50 ms, then their share of `d`'s polls.
-fn idle_polls<S: StackfulInitSystem>(d: &cmpth::resumable::common::duty::Duty) -> u64 {
+fn idle_polls<S: StackfulInitSystem>(d: &cmpth::PeriodicDuty<PrivateDuties>) -> u64 {
     let before = d.stats().worker_polls;
     S::builder().workers(3).run(|| {
         let t0 = Instant::now();
@@ -166,7 +167,7 @@ fn idle_workers_serve_their_own_registry() {
     let n = Arc::new(AtomicUsize::new(0));
     let n2 = Arc::clone(&n);
     // Long obligation period, so the keeper leaves it to idle workers.
-    let d = PRIVATE.duty(Duration::from_micros(200), Duration::from_micros(200), DutyPlace::Anywhere, move || {
+    let d = <PrivateDuties as cmpth::DutyService>::duty(Duration::from_micros(200), Duration::from_micros(200), DutyPlace::Anywhere, move || {
         n2.fetch_add(1, Ordering::Relaxed);
         true
     });

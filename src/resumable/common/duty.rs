@@ -1,38 +1,25 @@
 //! The standard [`DutyService`]: duties in a [`DutyRegistry`], run by idle
-//! workers and a keeper thread.  Three kinds share one mechanism:
-//!
-//! - an obligation: a transport whose progress engine serves other
-//!   processes' requests must run at least every `period`, whether or not a
-//!   task waits for it ([`DutyService::duty`]);
-//! - waits: tasks suspended until a completion only a poll can detect (a
-//!   transport's requests) register as waiters ([`DutyLike::waiter`]), and
-//!   while there is one the duty runs every `wait_period`
-//!   ([`DutyService::on_demand`] has no obligation at all, only waits);
-//! - deadlines: a duty may ask to run at a given time
-//!   ([`DutyLike::set_deadline`]); [`DutyService::sleep`] is built on that.
+//! workers and a keeper thread.
 //!
 //! A duty is run, cheapest first, by:
 //!
-//! 1. whoever makes the progress anyway, reporting it with
-//!    [`DutyLike::touch`] (the duty's `poll` does not run then);
-//! 2. an idle worker, once the duty is half due (a deadline: once due), at
-//!    the points where its idle policy already does something slow (yields
-//!    its thread, or goes to sleep);
-//! 3. the keeper, a thread asleep until the earliest due time, if nobody
-//!    touched or ran the duty by then.
+//! 1. an idle worker, once its `from` time has come, at the points where
+//!    its idle policy already does something slow (yields its thread, or
+//!    goes to sleep);
+//! 2. the keeper, a thread asleep until the earliest `by` time, if no idle
+//!    worker ran it by then.
 //!
-//! A duty whose `poll` may block (it waits for something, or must not run
-//! on a worker) is registered [`DutyPlace::Keeper`]: only the keeper runs
-//! it.
+//! A duty registered [`DutyPlace::Keeper`] (transitional: a poll that may
+//! block) only runs on the keeper.
 //!
 //! Busy workers never check, and neither does a worker between two tasks
 //! (fork-join code hits the idle loop between tasks): the scheduler's paths
 //! are unchanged up to the policy's yield, where a process without duties
-//! pays one relaxed load.  A duty's `poll` returns whether it did
-//! something; after [`IDLE_POLLS`] polls in a row that did nothing, the
-//! period doubles up to the duty's maximum, and a poll that did something or
-//! a touch resets it.  All polls run under one lock, so a dropped [`Duty`]
-//! is never polled again.
+//! pays one relaxed load.  All polls run under one lock, so a dropped
+//! [`Duty`] is never polled again, and one duty's polls never overlap.
+//!
+//! Times inside are nanoseconds since the first use; a [`RegistryClock`]
+//! converts its own times to that scale.
 //!
 //! Every [`DutyDomain`] is a [`DutyService`]: it registers duties in its
 //! registry, and the idle workers of a system whose `Duties` it is serve
@@ -40,134 +27,169 @@
 //! one, a domain of one's own a `static` registry, and [`NoDuties`] the
 //! process-wide one without serving it.
 
+use std::cell::UnsafeCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use crate::traits::{DutyLike, DutyPlace, DutyService, DutyToucherLike};
+use crate::traits::{Due, DutyClock, DutyHandleLike, DutyPlace, DutyRequesterLike, DutyService, DutyStats, DutyWaitHint, TimeOf};
 
-/// Polls in a row that did nothing before a duty's period doubles.
-pub const IDLE_POLLS: u32 = 50;
-
-/// "Never" as a time or a period.
+/// "Never" as a time.
 const NEVER: u64 = u64::MAX;
 
-/// How often an idle worker runs a duty that has waiters.
-const EAGER_NS: u64 = 1000;
+/// A clock a [`DutyRegistry`] can keep times of: its times convert to and
+/// from the registry's nanoseconds.
+pub trait RegistryClock: DutyClock {
+    fn to_ns(t: Self::Time) -> u64;
+    fn from_ns(n: u64) -> Self::Time;
+}
+
+/// The std monotonic clock ([`Instant`]).
+pub struct StdClock;
+
+impl DutyClock for StdClock {
+    type Time = Instant;
+
+    #[inline]
+    fn now() -> Instant {
+        Instant::now()
+    }
+}
+
+impl RegistryClock for StdClock {
+    fn to_ns(t: Instant) -> u64 {
+        ns(t.saturating_duration_since(epoch()))
+    }
+
+    fn from_ns(n: u64) -> Instant {
+        epoch() + Duration::from_nanos(n.min(NEVER / 2))
+    }
+}
+
+type PollFn = Box<dyn FnMut(u64) -> Option<(u64, u64)> + Send>;
 
 struct Inner {
     home: &'static DutyRegistry,
-    poll: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Called only under the registry's lock.
+    poll: UnsafeCell<PollFn>,
     place: DutyPlace,
-    /// Time (see `now_ns`) of the last poll or touch.
-    last: AtomicU64,
-    /// Current obligation period, between `min` and `max`; `NEVER` if none.
-    period: AtomicU64,
-    min: AtomicU64,
-    max: AtomicU64,
-    /// Period while `waiters != 0`.
-    wait_period: AtomicU64,
+    /// When an idle worker may run it; `NEVER` if not planned.
+    from: AtomicU64,
+    /// When the keeper must; `NEVER` if not planned.
+    by: AtomicU64,
+    /// Waiting tasks (hints), counted here so the registry's total stays
+    /// right whatever is dropped first.
     waiters: AtomicUsize,
-    /// Requested time of the next poll; `NEVER` if none.
-    deadline: AtomicU64,
-    idle_polls: AtomicU32,
     keeper_polls: AtomicU64,
     worker_polls: AtomicU64,
 }
 
-impl Inner {
-    fn effective_period(&self) -> u64 {
-        let p = self.period.load(Ordering::Relaxed);
-        if self.waiters.load(Ordering::Relaxed) != 0 {
-            p.min(self.wait_period.load(Ordering::Relaxed))
-        } else {
-            p
-        }
-    }
+// SAFETY: `poll` is only touched under the registry's lock.
+unsafe impl Sync for Inner {}
 
+impl Inner {
     /// When the keeper must run it.
     fn due(&self) -> u64 {
-        let last = self.last.load(Ordering::Relaxed);
-        last.saturating_add(self.effective_period()).min(self.deadline.load(Ordering::Relaxed))
+        self.by.load(Ordering::Relaxed)
     }
 
-    /// When an idle worker may run it: half due, or with waiters, almost
-    /// at once (it has nothing better to do, and a waiter's completion
-    /// found late delays its task by as much).
+    /// When an idle worker may run it.
     fn half_due(&self) -> u64 {
-        let last = self.last.load(Ordering::Relaxed);
-        let gap = if self.waiters.load(Ordering::Relaxed) != 0 { EAGER_NS } else { self.effective_period() / 2 };
-        last.saturating_add(gap).min(self.deadline.load(Ordering::Relaxed))
+        self.from.load(Ordering::Relaxed)
+    }
+
+    fn request(&self, from: u64, by: u64) {
+        self.from.fetch_min(from.min(by), Ordering::Relaxed);
+        self.by.fetch_min(by, Ordering::Relaxed);
+        replan(self);
+    }
+
+    fn waiter_came(&self) {
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        self.home.waiters.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn waiter_left(&self) {
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        self.home.waiters.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// A registered duty; dropping it unregisters it.
-pub struct Duty(Arc<Inner>);
+/// A registered duty of a [`DutyRegistry`]; dropping it unregisters it.
+pub struct Duty<C = StdClock>(Arc<Inner>, PhantomData<fn() -> C>);
 
-/// See [`DutyLike::toucher`].
-#[derive(Clone)]
-pub struct DutyToucher(Arc<Inner>);
+/// See [`DutyHandleLike::requester`].
+pub struct DutyRequester<C = StdClock>(Arc<Inner>, PhantomData<fn() -> C>);
 
-impl DutyToucherLike for DutyToucher {
-    type Waiter = DutyWaiter;
+impl<C> Clone for DutyRequester<C> {
+    fn clone(&self) -> Self {
+        DutyRequester(Arc::clone(&self.0), PhantomData)
+    }
+}
+
+impl<C: RegistryClock> DutyWaitHint for Duty<C> {
+    fn waiter_came(&self) {
+        self.0.waiter_came();
+    }
+
+    fn waiter_left(&self) {
+        self.0.waiter_left();
+    }
+}
+
+impl<C: RegistryClock> DutyWaitHint for DutyRequester<C> {
+    fn waiter_came(&self) {
+        self.0.waiter_came();
+    }
+
+    fn waiter_left(&self) {
+        self.0.waiter_left();
+    }
+}
+
+impl<C: RegistryClock> DutyRequesterLike for DutyRequester<C> {
+    type Time = C::Time;
 
     #[inline]
-    fn touch(&self) {
-        touch(&self.0);
-    }
-
-    fn waiter(&self) -> DutyWaiter {
-        DutyWaiter::new(&self.0)
+    fn request(&self, due: Due<C::Time>) {
+        self.0.request(C::to_ns(due.from), C::to_ns(due.by));
     }
 }
 
-/// A registered waiter of a duty (see [`DutyLike::waiter`]); dropping it
-/// unregisters it.
-pub struct DutyWaiter(Arc<Inner>);
+impl<C: RegistryClock> DutyHandleLike for Duty<C> {
+    type Time = C::Time;
+    type Requester = DutyRequester<C>;
 
-impl DutyWaiter {
-    fn new(i: &Arc<Inner>) -> DutyWaiter {
-        i.home.waiters.fetch_add(1, Ordering::Relaxed);
-        if i.waiters.fetch_add(1, Ordering::Relaxed) == 0 {
-            replan(i);
+    #[inline]
+    fn request(&self, due: Due<C::Time>) {
+        self.0.request(C::to_ns(due.from), C::to_ns(due.by));
+    }
+
+    fn requester(&self) -> DutyRequester<C> {
+        DutyRequester(Arc::clone(&self.0), PhantomData)
+    }
+
+    fn stats(&self) -> DutyStats {
+        DutyStats {
+            keeper_polls: self.0.keeper_polls.load(Ordering::Relaxed),
+            worker_polls: self.0.worker_polls.load(Ordering::Relaxed),
         }
-        DutyWaiter(Arc::clone(i))
     }
 }
 
-impl Drop for DutyWaiter {
+impl<C> Drop for Duty<C> {
     fn drop(&mut self) {
-        self.0.waiters.fetch_sub(1, Ordering::Relaxed);
-        self.0.home.waiters.fetch_sub(1, Ordering::Relaxed);
+        let home = self.0.home;
+        let mut reg = home.reg.lock().unwrap();
+        reg.retain(|d| !Arc::ptr_eq(d, &self.0));
+        home.active.fetch_sub(1, Ordering::Relaxed);
     }
-}
-
-#[inline]
-fn touch(i: &Inner) {
-    let now = now_ns();
-    // Store only when it moves the due time noticeably: touches come from
-    // every thread that calls into the resource.
-    let grain = i.min.load(Ordering::Relaxed).min(i.wait_period.load(Ordering::Relaxed)) / 4;
-    if now.wrapping_sub(i.last.load(Ordering::Relaxed)) > grain {
-        i.last.store(now, Ordering::Relaxed);
-        let min = i.min.load(Ordering::Relaxed);
-        if i.period.load(Ordering::Relaxed) != min {
-            i.period.store(min, Ordering::Relaxed);
-            i.idle_polls.store(0, Ordering::Relaxed);
-        }
-    }
-}
-
-/// How often a duty's `poll` ran, by whom.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DutyStats {
-    pub keeper_polls: u64,
-    pub worker_polls: u64,
 }
 
 /// Settings of a [`DutyRegistry`].
@@ -205,12 +227,13 @@ impl DutyOptions {
 ///
 /// ```
 /// use std::time::Duration;
-/// use cmpth::{DutyOptions, DutyDomain, DutyPlace, DutyRegistry, DutyService};
+/// use cmpth::{DutyOptions, DutyDomain, DutyPlace, DutyRegistry, DutyService, StdClock};
 ///
 /// static MINE: DutyRegistry = DutyRegistry::new(DutyOptions::DEFAULT);
 ///
 /// pub struct MyDuties;
 /// impl DutyDomain for MyDuties {
+///     type Clock = StdClock;
 ///     fn registry() -> &'static DutyRegistry {
 ///         &MINE
 ///     }
@@ -275,21 +298,37 @@ impl DutyRegistry {
         self.options.get_or_init(|| self.init.unwrap_or_else(DutyOptions::from_env))
     }
 
-    /// [`DutyService::duty`] in this registry.
-    pub fn duty(
+    /// [`DutyService::register`] in this registry, on clock `C`.
+    pub fn register<C: RegistryClock>(
         &'static self,
-        period: Duration,
-        max_period: Duration,
+        first: Option<Due<C::Time>>,
         place: DutyPlace,
-        poll: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> Duty {
-        let min = ns(period).max(1000);
-        self.register(min, ns(max_period).max(min), min, place, Box::new(poll))
+        mut poll: impl FnMut(C::Time) -> Option<Due<C::Time>> + Send + 'static,
+    ) -> Duty<C> {
+        let first = first.map(|d| (C::to_ns(d.from), C::to_ns(d.by)));
+        let f: PollFn = Box::new(move |now| poll(C::from_ns(now)).map(|d| (C::to_ns(d.from), C::to_ns(d.by))));
+        Duty(self.register_ns(first, place, f), PhantomData)
     }
 
-    /// [`DutyService::on_demand`] in this registry.
-    pub fn on_demand(&'static self, wait_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> Duty {
-        self.register(NEVER, NEVER, ns(wait_period).max(1000), place, Box::new(poll))
+    fn register_ns(&'static self, first: Option<(u64, u64)>, place: DutyPlace, poll: PollFn) -> Arc<Inner> {
+        let (from, by) = first.unwrap_or((NEVER, NEVER));
+        let inner = Arc::new(Inner {
+            home: self,
+            poll: UnsafeCell::new(poll),
+            place,
+            from: AtomicU64::new(from.min(by)),
+            by: AtomicU64::new(by),
+            waiters: AtomicUsize::new(0),
+            keeper_polls: AtomicU64::new(0),
+            worker_polls: AtomicU64::new(0),
+        });
+        self.reg.lock().unwrap().push(Arc::clone(&inner));
+        self.active.fetch_add(1, Ordering::Relaxed);
+        self.keeper.get_or_init(|| {
+            std::thread::Builder::new().name("cmpth-duty-keeper".into()).spawn(move || self.keep()).unwrap().thread().clone()
+        });
+        replan(&inner);
+        inner
     }
 }
 
@@ -297,6 +336,9 @@ impl DutyRegistry {
 /// [`registry`](Self::registry), and the idle workers of a system whose
 /// `Duties` this is serve [`served`](Self::served).
 pub trait DutyDomain: Send + Sync + 'static {
+    /// The clock duties of this domain name times on.
+    type Clock: RegistryClock;
+
     fn registry() -> &'static DutyRegistry;
 
     /// The registry the workers serve; `None`: none, and the idle
@@ -308,15 +350,16 @@ pub trait DutyDomain: Send + Sync + 'static {
 }
 
 impl<D: DutyDomain> DutyService for D {
-    type Duty = Duty;
+    type Clock = D::Clock;
+    type Handle = Duty<D::Clock>;
     type Sleep = Sleep;
 
-    fn duty(period: Duration, max_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> Duty {
-        D::registry().duty(period, max_period, place, poll)
-    }
-
-    fn on_demand(wait_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> Duty {
-        D::registry().on_demand(wait_period, place, poll)
+    fn register(
+        first: Option<Due<TimeOf<D>>>,
+        place: DutyPlace,
+        poll: impl FnMut(TimeOf<D>) -> Option<Due<TimeOf<D>>> + Send + 'static,
+    ) -> Duty<D::Clock> {
+        D::registry().register::<D::Clock>(first, place, poll)
     }
 
     /// The timers are a duty of the process-wide registry, whichever the
@@ -330,6 +373,8 @@ impl<D: DutyDomain> DutyService for D {
 pub struct GlobalDuties;
 
 impl DutyDomain for GlobalDuties {
+    type Clock = StdClock;
+
     #[inline(always)]
     fn registry() -> &'static DutyRegistry {
         DutyRegistry::global()
@@ -343,6 +388,8 @@ impl DutyDomain for GlobalDuties {
 pub struct NoDuties;
 
 impl DutyDomain for NoDuties {
+    type Clock = StdClock;
+
     #[inline(always)]
     fn registry() -> &'static DutyRegistry {
         DutyRegistry::global()
@@ -356,8 +403,12 @@ impl DutyDomain for NoDuties {
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
+fn epoch() -> Instant {
+    *EPOCH.get_or_init(Instant::now)
+}
+
 fn now_ns() -> u64 {
-    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    epoch().elapsed().as_nanos() as u64
 }
 
 fn ns(d: Duration) -> u64 {
@@ -381,118 +432,17 @@ fn replan(i: &Inner) {
     }
 }
 
-impl DutyRegistry {
-    fn register(&'static self, min: u64, max: u64, wait: u64, place: DutyPlace, poll: Box<dyn Fn() -> bool + Send + Sync>) -> Duty {
-        let inner = Arc::new(Inner {
-            home: self,
-            poll,
-            place,
-            last: AtomicU64::new(now_ns()),
-            period: AtomicU64::new(min),
-            min: AtomicU64::new(min),
-            max: AtomicU64::new(max),
-            wait_period: AtomicU64::new(wait),
-            waiters: AtomicUsize::new(0),
-            deadline: AtomicU64::new(NEVER),
-            idle_polls: AtomicU32::new(0),
-            keeper_polls: AtomicU64::new(0),
-            worker_polls: AtomicU64::new(0),
-        });
-        self.reg.lock().unwrap().push(Arc::clone(&inner));
-        self.active.fetch_add(1, Ordering::Relaxed);
-        self.keeper.get_or_init(|| {
-            std::thread::Builder::new().name("cmpth-duty-keeper".into()).spawn(move || self.keep()).unwrap().thread().clone()
-        });
-        replan(&inner);
-        Duty(inner)
-    }
-}
-
-impl DutyLike for Duty {
-    type Toucher = DutyToucher;
-    type Waiter = DutyWaiter;
-
-    fn set_period(&self, period: Option<(Duration, Duration)>) {
-        let (min, max) = match period {
-            Some((p, m)) => {
-                let min = ns(p).max(1000);
-                (min, ns(m).max(min))
-            }
-            None => (NEVER, NEVER),
-        };
-        let i = &self.0;
-        i.min.store(min, Ordering::Relaxed);
-        i.max.store(max, Ordering::Relaxed);
-        i.period.store(min, Ordering::Relaxed);
-        i.idle_polls.store(0, Ordering::Relaxed);
-        replan(i);
-    }
-
-    fn set_wait_period(&self, period: Duration) {
-        self.0.wait_period.store(ns(period).max(1000), Ordering::Relaxed);
-        replan(&self.0);
-    }
-
-    fn set_deadline(&self, at: Option<Instant>) {
-        set_deadline(&self.0, at);
-    }
-
-    #[inline]
-    fn touch(&self) {
-        touch(&self.0);
-    }
-
-    fn waiter(&self) -> DutyWaiter {
-        DutyWaiter::new(&self.0)
-    }
-
-    fn toucher(&self) -> DutyToucher {
-        DutyToucher(Arc::clone(&self.0))
-    }
-}
-
-impl Duty {
-    pub fn stats(&self) -> DutyStats {
-        DutyStats {
-            keeper_polls: self.0.keeper_polls.load(Ordering::Relaxed),
-            worker_polls: self.0.worker_polls.load(Ordering::Relaxed),
-        }
-    }
-}
-
-fn set_deadline(i: &Inner, at: Option<Instant>) {
-    let t = at.map_or(NEVER, |at| ns(at.saturating_duration_since(*EPOCH.get_or_init(Instant::now))));
-    i.deadline.store(t, Ordering::Relaxed);
-    replan(i);
-}
-
-impl Drop for Duty {
-    fn drop(&mut self) {
-        let home = self.0.home;
-        let mut reg = home.reg.lock().unwrap();
-        reg.retain(|d| !Arc::ptr_eq(d, &self.0));
-        home.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// Run `d`'s poll (registry lock held) and update its period.
+/// Run `d`'s poll (registry lock held) and plan its next run.  A request
+/// made before the poll starts is cleared with the plan: the poll
+/// satisfies it.  One made during the poll stays.
 fn run(d: &Inner, by_keeper: bool) {
-    d.deadline.store(NEVER, Ordering::Relaxed);
-    let did = (d.poll)();
-    d.last.store(now_ns(), Ordering::Relaxed);
-    let (min, max) = (d.min.load(Ordering::Relaxed), d.max.load(Ordering::Relaxed));
-    if did {
-        d.period.store(min, Ordering::Relaxed);
-        d.idle_polls.store(0, Ordering::Relaxed);
-    } else if max > min {
-        let n = d.idle_polls.load(Ordering::Relaxed) + 1;
-        if n >= IDLE_POLLS {
-            let p = d.period.load(Ordering::Relaxed);
-            d.period.store(p.saturating_mul(2).min(max), Ordering::Relaxed);
-            d.idle_polls.store(0, Ordering::Relaxed);
-        } else {
-            d.idle_polls.store(n, Ordering::Relaxed);
-        }
+    d.from.store(NEVER, Ordering::Relaxed);
+    d.by.store(NEVER, Ordering::Relaxed);
+    // SAFETY: under the registry's lock.
+    let next = unsafe { (*d.poll.get())(now_ns()) };
+    if let Some((from, by)) = next {
+        d.from.fetch_min(from.min(by), Ordering::Relaxed);
+        d.by.fetch_min(by, Ordering::Relaxed);
     }
     let c = if by_keeper { &d.keeper_polls } else { &d.worker_polls };
     c.fetch_add(1, Ordering::Relaxed);
@@ -693,11 +643,9 @@ struct TimerQueue {
 }
 
 struct Timers {
-    /// Also guards the timer duty's deadline: both `fire_timers` and a new
-    /// sleeper set it under this lock, so neither overwrites the other's.
     q: Mutex<TimerQueue>,
     seq: AtomicU64,
-    duty: OnceLock<Duty>,
+    duty: OnceLock<Arc<Inner>>,
 }
 
 static TIMERS: OnceLock<Timers> = OnceLock::new();
@@ -708,15 +656,17 @@ fn timers() -> &'static Timers {
         seq: AtomicU64::new(0),
         duty: OnceLock::new(),
     });
-    t.duty.get_or_init(|| DutyRegistry::global().on_demand(Duration::from_secs(3600), DutyPlace::Anywhere, fire_timers));
+    // Never dropped: the timers live as long as the process.
+    t.duty.get_or_init(|| DutyRegistry::global().register_ns(None, DutyPlace::Anywhere, Box::new(fire_timers)));
     t
 }
 
-/// The timer duty's poll: wake every sleeper whose time has come.
-fn fire_timers() -> bool {
+/// The timer duty's poll: wake every sleeper whose time has come; the next
+/// run is the earliest time left.
+fn fire_timers(now: u64) -> Option<(u64, u64)> {
     let t = TIMERS.get().unwrap();
-    let now = now_ns();
     let mut woken = Vec::new();
+    let next;
     {
         let mut q = t.q.lock().unwrap();
         while let Some(&Reverse((at, id))) = q.heap.peek() {
@@ -731,17 +681,12 @@ fn fire_timers() -> bool {
                 }
             }
         }
-        if let Some(&Reverse((at, _))) = q.heap.peek() {
-            // Under the registry lock: set the field directly (`run` has
-            // cleared it); the caller recomputes the plan.
-            t.duty.get().unwrap().0.deadline.fetch_min(at, Ordering::Relaxed);
-        }
+        next = q.heap.peek().map(|&Reverse((at, _))| (at, at));
     }
-    let did = !woken.is_empty();
     for w in woken {
         w.wake();
     }
-    did
+    next
 }
 
 /// A future that resolves at a given time (see [`DutyService::sleep`]).
@@ -771,16 +716,13 @@ impl Future for Sleep {
                 let t = timers();
                 let id = t.seq.fetch_add(1, Ordering::Relaxed);
                 let slot = Arc::new(TimerSlot { fired: AtomicBool::new(false), waker: Mutex::new(Some(cx.waker().clone())) });
-                let d = &t.duty.get().unwrap().0;
-                let earlier = {
+                {
                     let mut q = t.q.lock().unwrap();
                     q.slots.insert(id, Arc::clone(&slot));
                     q.heap.push(Reverse((this.at, id)));
-                    d.deadline.fetch_min(this.at, Ordering::Relaxed) > this.at
-                };
-                if earlier {
-                    replan(d);
                 }
+                // After the push: a poll that starts later sees the entry.
+                t.duty.get().unwrap().request(this.at, this.at);
                 this.slot = Some((id, slot));
                 Poll::Pending
             }
