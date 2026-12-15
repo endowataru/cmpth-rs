@@ -74,3 +74,61 @@ fn yield_runs_ready_duties() {
     assert!(st.worker_polls > 0, "{st:?}");
     assert_eq!(st.keeper_polls, 0, "{st:?}");
 }
+
+/// A future that yields by waking itself once.
+async fn wake_self() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// The same with the waits written as `block_on` of a future that wakes
+/// itself (a transport's polling wait): the wake during the poll is a
+/// yield too.
+#[test]
+fn self_waking_block_on_runs_ready_duties() {
+    use cmpth::BlockOnSystem;
+    let flag = Arc::new(AtomicBool::new(false));
+    let f2 = Arc::clone(&flag);
+    let d = Arc::new(<SlowKeeperDuties as DutyService>::on_demand(Duration::from_micros(100), DutyPlace::Anywhere, move || {
+        f2.store(true, Ordering::Relaxed);
+        true
+    }));
+    let t0 = Instant::now();
+    let d2 = Arc::clone(&d);
+    Sys::builder().workers(2).run(move || {
+        let wait = move |flag: &AtomicBool, d: &cmpth::PeriodicDuty<SlowKeeperDuties>| {
+            while t0.elapsed() < Duration::from_millis(20) {
+                std::hint::spin_loop();
+            }
+            let _w = d.waiter();
+            Sys::block_on(async {
+                while !flag.load(Ordering::Relaxed) {
+                    wake_self().await;
+                    assert!(t0.elapsed() < Duration::from_secs(5), "the duty never ran");
+                }
+            });
+        };
+        let hs: Vec<_> = (0..3)
+            .map(|_| {
+                let (flag, d) = (Arc::clone(&flag), Arc::clone(&d2));
+                Sys::spawn(move || wait(&flag, &d))
+            })
+            .collect();
+        wait(&flag, &d2);
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
+    let st = d.stats();
+    assert!(st.worker_polls > 0, "{st:?}");
+    assert_eq!(st.keeper_polls, 0, "{st:?}");
+}
