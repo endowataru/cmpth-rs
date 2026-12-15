@@ -107,6 +107,11 @@ impl<T: Send + 'static> WorkerRunQueue<T> for HybridRunQueue<T> {
         self.deferred.try_take()
     }
 
+    #[inline]
+    fn has_ordinary(&self) -> bool {
+        !unsafe { &*self.main.get() }.is_empty()
+    }
+
     fn stealer(&self) -> Self::Stealer {
         HybridStealer { main: self.main_stealer.clone(), deferred: Arc::clone(&self.deferred) }
     }

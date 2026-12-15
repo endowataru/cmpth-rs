@@ -120,6 +120,10 @@ pub trait LocalQueue<S: WorkerSystem> {
     /// Take what this worker should run next.
     fn try_pop(&self) -> Option<S::SuspendedToken>;
 
+    /// A task's `yield_now` just resumed on this worker (see
+    /// `WorkerCore::after_yield`).
+    fn after_yield(&self) {}
+
     /// Try to steal one task from another worker. `Steal::Retry` means some
     /// victim had work but it could not be taken right now — distinct from
     /// `Steal::Empty` (every victim scanned was genuinely empty) so callers
@@ -510,6 +514,11 @@ impl<S: WorkerSystem + PoolSystem> LocalQueue<S> for UltWorker<S> {
     #[inline]
     fn try_pop(&self) -> Option<S::SuspendedToken> {
         self.core.try_pop()
+    }
+
+    #[inline]
+    fn after_yield(&self) {
+        self.core.after_yield();
     }
 
     #[inline]
