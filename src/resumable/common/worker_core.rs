@@ -73,6 +73,10 @@ pub struct WorkerCore<S: WorkerSystem> {
     dispatch: <S::Dispatch as DispatchPolicy>::State,
     hooks: HooksSlot<S::Hooks>,
     pool: Cell<*const PoolCore<S>>,
+    /// Yields in a row that found no ordinary work: the worker only runs
+    /// deferred tasks (waiters polling with `yield_now`), so it is as good
+    /// as idle (see [`after_yield`](Self::after_yield)).
+    idle_yields: Cell<u32>,
 }
 
 // SAFETY: `Cell` fields, `steal` and `dispatch` are only ever touched by the
@@ -90,6 +94,27 @@ impl<S: WorkerSystem> WorkerCore<S> {
             dispatch: Default::default(),
             hooks: HooksSlot::default(),
             pool: Cell::new(std::ptr::null()),
+            idle_yields: Cell::new(0),
+        }
+    }
+
+    /// After a task's `yield_now` resumed on this worker: run the ready
+    /// duties (a yield is a point where other work may go first), and if
+    /// the worker only has deferred tasks, act as the idle loop would:
+    /// every 64 such yields, let the base thread's other threads run.
+    #[inline(never)]
+    pub(crate) fn after_yield(&self) {
+        if let Some(r) = <S::Duties as crate::resumable::common::duty::DutyDomain>::served() {
+            r.run_idle();
+        }
+        if self.deque.has_ordinary() {
+            self.idle_yields.set(0);
+            return;
+        }
+        let n = self.idle_yields.get().wrapping_add(1);
+        self.idle_yields.set(n);
+        if n & 0x3F == 0 {
+            <S::Base as crate::traits::SpawnableStackfulTaskSystem>::yield_now();
         }
     }
 
@@ -116,8 +141,14 @@ impl<S: WorkerSystem> LocalQueue<S> for WorkerCore<S> {
 
     #[inline]
     fn defer(&self, c: S::SuspendedToken) {
+        // With no ordinary work here the deferred task runs next on this
+        // worker anyway: waking a sleeping worker for it only makes the
+        // two take turns.
+        let others = self.deque.has_ordinary();
         self.deque.defer(c);
-        self.pool().idle.new_work();
+        if others {
+            self.pool().idle.new_work();
+        }
     }
 
     #[inline]

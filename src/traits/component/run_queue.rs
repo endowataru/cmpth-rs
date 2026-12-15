@@ -65,6 +65,13 @@ pub trait WorkerRunQueue<T: Send>: Send + Sync + 'static {
     /// Take what this worker should run next.
     fn try_pop(&self) -> Option<T>;
 
+    /// Owner side: whether ordinary (`push`ed, not deferred) work is queued
+    /// here.  May over-report; the default always does.
+    #[inline]
+    fn has_ordinary(&self) -> bool {
+        true
+    }
+
     /// A cloneable handle other workers steal through.
     fn stealer(&self) -> Self::Stealer;
 }

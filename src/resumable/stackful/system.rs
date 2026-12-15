@@ -451,7 +451,10 @@ where
         use crate::resumable::common::worker::WorkerOps;
         use crate::resumable::stackful::worker::StackfulWorker;
         match M::Worker::current() {
-            Some(wk) => { wk.yield_now(); }
+            Some(wk) => {
+                use crate::resumable::common::worker::LocalQueue;
+                wk.yield_now().after_yield();
+            }
             None => <<M as UltConfig>::Base as SpawnableStackfulTaskSystem>::yield_now(),
         }
     }
