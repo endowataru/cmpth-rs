@@ -46,6 +46,11 @@ without a deprecation cycle (see README "Status").
   yields find no ordinary work acts as idle: it yields its base thread
   every 64 such yields, and deferring a task there no longer wakes a
   sleeping worker (`WorkerRunQueue::has_ordinary`).
+- **`block_on` on a ULT yields when its future woke during its own poll**
+  (a future that yields by waking itself, or a completion racing the
+  poll): it polls again after the worker's other ready tasks and the ready
+  duties, as `yield_now` does.  It used to re-poll at once, so such a wait
+  was a spin no other task of the worker could interrupt.
 - **`StackfulBuilder::run` no longer needs `'static`.**  `f` runs on the
   caller's own stack and finishes before `run` returns, so it may borrow
   from the caller and return a borrow; `F` and `R` only need `Send`.
