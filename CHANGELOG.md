@@ -21,22 +21,31 @@ without a deprecation cycle (see README "Status").
 
 ### Changed
 
-- **Duties name their next run.**  The core of `DutyService` is now
-  `register(first, place, poll)`: `poll(now)` does its step and returns
-  the next run as a `Due { from, by }` (an idle worker may run it from
-  `from`, someone must by `by`), or `None` until requested.
-  `DutyHandleLike::request` / `DutyRequesterLike::request` ask for a run
-  earlier and never delay one, so requests from several threads never
-  cancel each other.  Times are on the service's own clock
-  (`DutyService::Clock: DutyClock`; `DutyDomain::Clock: RegistryClock`,
-  `StdClock` for the provided domains), so a service may change clocks
-  behind the same calls.  Periods with backoff, waiters, deadlines and
-  touches are `PeriodicDuty`, built on the core; `DutyService::duty`,
-  `on_demand` and the `DutyLike` methods keep their meaning.  A touch no
-  longer keeps the keeper asleep: the run due before it finds the touch
-  and skips `poll`.  `DutyService::Duty` is replaced by `DutyOf<S>` =
+- **Duties name their next run, and run by cost.**  The core of
+  `DutyService` is now `register(first, place, poll)`: `poll(now)` does its
+  step and returns when it next becomes worth running, or `None` until
+  requested; `DutyHandleLike::request` / `DutyRequesterLike::request` only
+  bring a run forward, so requests from several threads never cancel each
+  other.  Times are on the service's own clock (`DutyService::Clock:
+  DutyClock`; `DutyDomain::Clock: RegistryClock`, `StdClock` for the
+  provided domains) and are hints, not deadlines.  A ready poll runs at
+  once on a worker that loses nothing by it (an idle worker, or a task's
+  `yield_now`), most valuable first: parties blocked on it (its waiters
+  and `DutyWaitHint::blocked_hint`) per nanosecond of its measured cost.
+  The keeper runs it once the blocked parties' lost time exceeds its cost
+  plus `DutyOptions::keeper_cost` (default 20 us), or after
+  `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.  Periods
+  with backoff, waiters, deadlines and touches are `PeriodicDuty`, built on
+  the core, with the same calls as before (`DutyService::duty`,
+  `on_demand`, `DutyLike`); an obligation counts one blocked party, and a
+  touch no longer keeps the keeper asleep (the run due before it skips
+  `poll`).  `DutyService::Duty` is replaced by `DutyOf<S>` =
   `PeriodicDuty<S::Duties>`; `DutyRegistry::duty`/`on_demand` by
   `DutyRegistry::register`.
+- **A task's `yield_now` runs the ready duties**, and a worker whose
+  yields find no ordinary work acts as idle: it yields its base thread
+  every 64 such yields, and deferring a task there no longer wakes a
+  sleeping worker (`WorkerRunQueue::has_ordinary`).
 - **`StackfulBuilder::run` no longer needs `'static`.**  `f` runs on the
   caller's own stack and finishes before `run` returns, so it may borrow
   from the caller and return a borrow; `F` and `R` only need `Send`.
