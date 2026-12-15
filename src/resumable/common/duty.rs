@@ -245,21 +245,28 @@ pub struct DutyOptions {
     /// How long a ready duty that no one is blocked on may wait for a
     /// worker before the keeper runs it (so that every duty runs).
     pub idle_cap: Duration,
+    /// 0: the keeper sleeps until a duty is worth waking it.  Otherwise,
+    /// while some duty becomes ready within this time, the keeper stays
+    /// awake, yielding its CPU in a loop, and runs ready duties as an idle
+    /// worker would, at once: a progress thread's way, latency bought with
+    /// a CPU the OS shares with the workers.
+    pub keeper_spin: Duration,
 }
 
 impl DutyOptions {
     /// 100 us of searching, keeper at normal QoS, keeper cost 20 us, cap
-    /// 1 ms.
+    /// 1 ms, keeper asleep between runs.
     pub const DEFAULT: DutyOptions = DutyOptions {
         wait_spin: Duration::from_micros(100),
         background_keeper: false,
         keeper_cost: Duration::from_micros(20),
         idle_cap: Duration::from_millis(1),
+        keeper_spin: Duration::ZERO,
     };
 
     /// [`DEFAULT`](Self::DEFAULT), overridden by `CMPTH_WAIT_SPIN_US`,
-    /// `CMPTH_DUTY_QOS=background`, `CMPTH_DUTY_KEEPER_COST_US` and
-    /// `CMPTH_DUTY_CAP_US`.
+    /// `CMPTH_DUTY_QOS=background`, `CMPTH_DUTY_KEEPER_COST_US`,
+    /// `CMPTH_DUTY_CAP_US` and `CMPTH_DUTY_KEEPER_SPIN_US`.
     pub fn from_env() -> DutyOptions {
         let mut c = DutyOptions::DEFAULT;
         let us = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_micros);
@@ -271,6 +278,9 @@ impl DutyOptions {
         }
         if let Some(d) = us("CMPTH_DUTY_CAP_US") {
             c.idle_cap = d;
+        }
+        if let Some(d) = us("CMPTH_DUTY_KEEPER_SPIN_US") {
+            c.keeper_spin = d;
         }
         if std::env::var("CMPTH_DUTY_QOS").as_deref() == Ok("background") {
             c.background_keeper = true;
@@ -466,7 +476,7 @@ fn epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
-fn now_ns() -> u64 {
+pub(crate) fn now_ns() -> u64 {
     epoch().elapsed().as_nanos() as u64
 }
 
@@ -530,27 +540,34 @@ impl DutyRegistry {
         if self.options().background_keeper {
             sys::background();
         }
+        let spin = ns(self.options().keeper_spin);
         loop {
             // Until the plan below is stored, any replan unparks us.  The
             // fence pairs with `replan`'s: either it sees this or we see the
             // due time it stored.
             self.planned.store(NEVER, Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::SeqCst);
-            let next = {
+            let (next, half) = {
                 let reg = self.reg.lock().unwrap();
                 let now = now_ns();
                 // Due times of the duties only the keeper runs, and of the
-                // others, which a timed parked worker may cover.
-                let (mut mine, mut any) = (NEVER, NEVER);
+                // others, which a timed parked worker may cover.  A
+                // spinning keeper costs nothing more to run a duty: it
+                // runs the others when they are ready, as idle workers do.
+                let (mut mine, mut any, mut half) = (NEVER, NEVER, NEVER);
                 for d in reg.iter() {
-                    let mut due = d.due();
+                    let at = |d: &Inner| if spin != 0 && d.place == DutyPlace::Anywhere { d.half_due() } else { d.due() };
+                    let mut due = at(d);
                     if now >= due {
                         run(d, true);
-                        due = d.due();
+                        due = at(d);
                     }
                     match d.place {
                         DutyPlace::Keeper => mine = mine.min(due),
-                        DutyPlace::Anywhere => any = any.min(due),
+                        DutyPlace::Anywhere => {
+                            any = any.min(d.due());
+                            half = half.min(d.half_due());
+                        }
                     }
                 }
                 self.update_half_due(&reg);
@@ -561,8 +578,20 @@ impl DutyRegistry {
                 }
                 let next = mine.min(any);
                 self.planned.store(next, Ordering::Relaxed);
-                next
+                (next, mine.min(half))
             };
+            if spin != 0 && half.saturating_sub(now_ns()) <= spin {
+                // Stay awake until something is ready (a request lowers
+                // `half_due`) or the plan is due.
+                loop {
+                    std::thread::yield_now();
+                    let now = now_ns();
+                    if now >= half.min(next) || now >= self.half_due.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                continue;
+            }
             // A replan between the store above and the park unparks us
             // first, and `park` then returns at once.
             if next == NEVER {
