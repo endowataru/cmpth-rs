@@ -1,11 +1,11 @@
-//! The duty core: a poll names its next run on the service's clock, and
-//! requests only bring runs forward.
+//! The duty core: a poll names when it next becomes worth running, on the
+//! service's clock, and requests only bring runs forward.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use cmpth::{Due, DutyClock, DutyHandleLike, DutyPlace, DutyRequesterLike, DutyService, GlobalDuties};
+use cmpth::{DutyClock, DutyHandleLike, DutyPlace, DutyRequesterLike, DutyService, GlobalDuties};
 
 type D = GlobalDuties;
 type C = <D as DutyService>::Clock;
@@ -24,9 +24,9 @@ fn core() {
     let n = Arc::new(AtomicU64::new(0));
     let n2 = Arc::clone(&n);
     let now = C::now();
-    let h = D::register(Some(Due::at(now + Duration::from_millis(1))), DutyPlace::Anywhere, move |t| {
+    let h = D::register(Some(now + Duration::from_millis(1)), DutyPlace::Anywhere, move |t| {
         n2.fetch_add(1, Ordering::Relaxed);
-        Some(Due::at(t + Duration::from_millis(1)))
+        Some(t + Duration::from_millis(1))
     });
     std::thread::sleep(Duration::from_millis(50));
     let k = n.load(Ordering::Relaxed);
@@ -48,8 +48,8 @@ fn core() {
     assert_eq!(m.load(Ordering::Relaxed), 0, "ran without a request");
     let r = h.requester();
     let now = C::now();
-    r.request(Due::at(now + Duration::from_millis(2)));
-    h.request(Due::at(now + Duration::from_secs(60)));
+    r.request(now + Duration::from_millis(2));
+    h.request(now + Duration::from_secs(60));
     wait_until("requested run", || m.load(Ordering::Relaxed) == 1);
     std::thread::sleep(Duration::from_millis(10));
     assert_eq!(m.load(Ordering::Relaxed), 1, "more than one run for the requests");
@@ -61,7 +61,7 @@ fn core() {
         std::thread::scope(|s| {
             for _ in 0..4 {
                 let r = r.clone();
-                s.spawn(move || r.request(Due::at(C::now())));
+                s.spawn(move || r.request(C::now()));
             }
         });
         wait_until("concurrent requests", || m.load(Ordering::Relaxed) > before);

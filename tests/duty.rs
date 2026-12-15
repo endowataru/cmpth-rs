@@ -59,7 +59,9 @@ fn duties() {
     assert!(polls < 600, "{polls} polls with backoff");
     drop(d);
 
-    // On demand: never polled without waiters, every wait period with one.
+    // On demand: never polled without waiters; with one, ready at once and
+    // run by the keeper once the waiter's lost time exceeds the poll's and
+    // the keeper's cost (about every 20 us here, no worker being idle).
     let m = Arc::new(AtomicU64::new(0));
     let m2 = Arc::clone(&m);
     let d = ParkDualTaskSystem::on_demand(Duration::from_micros(200), DutyPlace::Anywhere, move || {
@@ -72,7 +74,7 @@ fn duties() {
     std::thread::sleep(Duration::from_millis(50));
     drop(w);
     let polls = m.load(Ordering::Relaxed);
-    assert!((10..=300).contains(&polls), "{polls} polls in 50 ms at 200 us with a waiter");
+    assert!((10..=10_000).contains(&polls), "{polls} polls in 50 ms with a waiter");
     std::thread::sleep(Duration::from_millis(5));
     let after = m.load(Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(30));

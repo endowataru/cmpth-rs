@@ -183,7 +183,8 @@ impl<M: UltDualConfig> SpawnableStackfulTaskSystem for UltDualSystem<M> {
         use crate::resumable::stackful::worker::StackfulWorker;
         match UltWorker::<Self>::current() {
             Some(wk) => {
-                wk.yield_now();
+                use crate::resumable::common::worker::LocalQueue;
+                wk.yield_now().after_yield();
                 if <<Self as crate::resumable::common::system::WorkerSystem>::Idle as crate::traits::component::idle::IdlePolicy>::YIELDS_BASE {
                     <M::Base as SpawnableStackfulTaskSystem>::yield_now();
                 }

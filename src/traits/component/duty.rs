@@ -2,12 +2,17 @@
 //! will announce its result (a transport's progress engine that serves
 //! other processes, requests whose completion only a poll detects, timers).
 //!
-//! The core is small.  A duty is a `poll` that says when it wants to run
-//! next ([`DutyService::register`] returns the handle), and anyone may ask
-//! for a run earlier ([`DutyHandleLike::request`]).  Times are on the
-//! service's own clock ([`DutyClock`]), so a service may use whatever clock
-//! it likes behind the same calls.  How the polls get CPU time (idle
-//! workers, a keeper thread, ...) is the service's business.
+//! The core is small.  A duty is a `poll` that says when it next becomes
+//! worth running ([`DutyService::register`] returns the handle), and anyone
+//! may ask for a run earlier ([`DutyHandleLike::request`]).  Times are on
+//! the service's own clock ([`DutyClock`]), so a service may use whatever
+//! clock it likes behind the same calls.
+//!
+//! Times are hints, not deadlines: nothing breaks if a poll runs late, the
+//! program only takes longer.  Who runs a poll, and when, is the service's
+//! business, decided by cost: running it is worth more the more parties
+//! are blocked until it runs ([`DutyWaitHint`]) and the cheaper it is, and
+//! costs whatever the runner gives up (nothing for an idle worker).
 //!
 //! [`PeriodicDuty`] builds the common shapes on that core: an obligation
 //! to run every period with backoff ([`DutyService::duty`]), waiters
@@ -37,26 +42,6 @@ pub trait DutyClock: Send + Sync + 'static {
     fn now() -> Self::Time;
 }
 
-/// When a duty should run: an idle worker may from `from`, and someone
-/// must by `by` (`from <= by`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Due<T> {
-    pub from: T,
-    pub by: T,
-}
-
-impl<T: Copy + Ord> Due<T> {
-    /// At `t` exactly: not earlier, not later.
-    pub fn at(t: T) -> Due<T> {
-        Due { from: t, by: t }
-    }
-
-    /// The earlier of two: each bound is the earlier one.
-    pub fn min(self, o: Due<T>) -> Due<T> {
-        Due { from: self.from.min(o.from), by: self.by.min(o.by) }
-    }
-}
-
 /// Where a duty's `poll` may run.  Transitional: a poll that may block
 /// breaks the contract above, and work that waits belongs in a task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,10 +58,10 @@ pub trait DutyHandleLike: DutyWaitHint + Send + Sync + 'static {
     type Time;
     type Requester: DutyRequesterLike<Time = Self::Time>;
 
-    /// Ask for a run within `due`.  Only ever brings the next run forward,
+    /// Ask for a run from `at` on.  Only ever brings the next run forward,
     /// so requests from several threads never cancel one another; a
     /// request made before a poll starts is satisfied by that poll.
-    fn request(&self, due: Due<Self::Time>);
+    fn request(&self, at: Self::Time);
 
     /// A handle that can only request, for code that does not own the duty.
     fn requester(&self) -> Self::Requester;
@@ -94,13 +79,18 @@ pub struct DutyStats {
     pub worker_polls: u64,
 }
 
-/// Hints about tasks waiting for what a duty detects: while there are
-/// some, the service may keep idle workers searching instead of sleeping
-/// (the completion may need this process's progress, or arrive soon).
-/// Calls pair up: one `waiter_left` per `waiter_came`.
+/// Who is blocked until the duty runs: how much running it is worth.
 pub trait DutyWaitHint {
+    /// A task of this process now waits for what the duty detects (pairs
+    /// with [`waiter_left`](Self::waiter_left)).  While there are some, the
+    /// service may also keep idle workers searching instead of sleeping.
     fn waiter_came(&self);
     fn waiter_left(&self);
+
+    /// How many parties outside this process's tasks are (or may be)
+    /// blocked until it runs, e.g. other processes waiting on this one's
+    /// progress; 0 if none or unknown.
+    fn blocked_hint(&self, n: u32);
 }
 
 /// See [`DutyHandleLike::requester`].  Requesting a dropped duty does
@@ -109,7 +99,7 @@ pub trait DutyRequesterLike: DutyWaitHint + Clone + Send + Sync + 'static {
     type Time;
 
     /// See [`DutyHandleLike::request`].
-    fn request(&self, due: Due<Self::Time>);
+    fn request(&self, at: Self::Time);
 }
 
 /// Registers duties and runs them.
@@ -118,13 +108,13 @@ pub trait DutyService: Send + Sync + 'static {
     type Handle: DutyHandleLike<Time = TimeOf<Self>>;
     type Sleep: Future<Output = ()> + Send + 'static;
 
-    /// Register `poll`: it runs first within `first` (`None`: only once
-    /// requested), then within what each run returns (`None`: only once
-    /// requested).  It gets the current time.
+    /// Register `poll`: it becomes worth running at `first` (`None`: once
+    /// requested), then at what each run returns (`None`: once requested).
+    /// It gets the current time.
     fn register(
-        first: Option<Due<TimeOf<Self>>>,
+        first: Option<TimeOf<Self>>,
         place: DutyPlace,
-        poll: impl FnMut(TimeOf<Self>) -> Option<Due<TimeOf<Self>>> + Send + 'static,
+        poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static,
     ) -> Self::Handle;
 
     /// A future that resolves after `d`: the task suspends meanwhile, and
@@ -216,19 +206,18 @@ impl<D: DutyService> PState<D> {
         if self.waiters.load(Ordering::Relaxed) != 0 { p.min(self.wait_period.load(Ordering::Relaxed)) } else { p }
     }
 
-    /// The next run as of now, in nanoseconds after `base`.
-    fn due_ns(&self) -> Option<(u64, u64)> {
+    /// When the next run becomes worth it, in nanoseconds after `base`:
+    /// a period after the last poll or touch, almost at once while tasks
+    /// wait, or at the deadline.
+    fn due_ns(&self) -> Option<u64> {
         let last = self.last.load(Ordering::Relaxed);
-        let p = self.effective_period();
-        let gap = if self.waiters.load(Ordering::Relaxed) != 0 { ns(EAGER).min(p) } else { p / 2 };
-        let dl = self.deadline.load(Ordering::Relaxed);
-        let by = last.saturating_add(p).min(dl);
-        let from = last.saturating_add(gap).min(dl);
-        (by != NEVER).then_some((from, by))
+        let gap = if self.waiters.load(Ordering::Relaxed) != 0 { ns(EAGER) } else { self.effective_period() };
+        let t = last.saturating_add(gap).min(self.deadline.load(Ordering::Relaxed));
+        (t != NEVER).then_some(t)
     }
 
-    fn due(&self) -> Option<Due<TimeOf<D>>> {
-        self.due_ns().map(|(f, b)| Due { from: self.abs(f), by: self.abs(b) })
+    fn due(&self) -> Option<TimeOf<D>> {
+        self.due_ns().map(|t| self.abs(t))
     }
 
     fn touch(&self) {
@@ -248,12 +237,12 @@ impl<D: DutyService> PState<D> {
 
     /// One run: skip `poll` if a touch since made it early, else poll
     /// and update the period.
-    fn run(&self, now: TimeOf<D>, poll: &(dyn Fn() -> bool + Send + Sync)) -> Option<Due<TimeOf<D>>> {
+    fn run(&self, now: TimeOf<D>, poll: &(dyn Fn() -> bool + Send + Sync)) -> Option<TimeOf<D>> {
         let n = self.rel(now);
         let dl = self.deadline.load(Ordering::Relaxed);
         if n < dl {
-            if let Some((from, _)) = self.due_ns() {
-                if n < from {
+            if let Some(t) = self.due_ns() {
+                if n < t {
                     return self.due();
                 }
             }
@@ -305,6 +294,9 @@ impl<D: DutyService> PeriodicDuty<D> {
         });
         let s = Arc::clone(&state);
         let handle = D::register(state.due(), place, move |now| s.run(now, &poll));
+        // An obligation stands for parties elsewhere that may be blocked on
+        // it (other processes waiting on this one's progress).
+        handle.blocked_hint(u32::from(period.is_some()));
         PeriodicDuty { state, handle }
     }
 
@@ -424,6 +416,7 @@ impl<D: DutyService> DutyLike for PeriodicDuty<D> {
         s.max.store(max, Ordering::Relaxed);
         s.period.store(min, Ordering::Relaxed);
         s.idle_polls.store(0, Ordering::Relaxed);
+        self.handle.blocked_hint(u32::from(period.is_some()));
         self.replan();
     }
 
@@ -441,7 +434,7 @@ impl<D: DutyService> DutyLike for PeriodicDuty<D> {
                 let t = D::Clock::now() + at.saturating_duration_since(std::time::Instant::now());
                 let n = s.rel(t);
                 s.deadline.store(n, Ordering::Relaxed);
-                self.handle.request(Due::at(s.abs(n)));
+                self.handle.request(s.abs(n));
             }
         }
     }
