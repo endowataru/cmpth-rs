@@ -27,6 +27,10 @@ pub trait DutySystem: 'static {
     }
 }
 
+/// The handle of a duty of system `S` registered with
+/// [`DutyService::register`] or [`DutyService::register_duty`].
+pub type DutyHandleOf<S> = <<S as DutySystem>::Duties as DutyService>::Handle;
+
 /// The periodic duty handle of system `S`.
 pub type DutyOf<S> = PeriodicDuty<<S as DutySystem>::Duties>;
 
