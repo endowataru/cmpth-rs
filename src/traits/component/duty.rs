@@ -102,6 +102,25 @@ pub trait DutyRequesterLike: DutyWaitHint + Clone + Send + Sync + 'static {
     fn request(&self, at: Self::Time);
 }
 
+/// A duty's work, registered with [`DutyService::register_duty`]: the
+/// form for a duty that knows who waits for it.
+pub trait Duty<T>: Send + Sync + 'static {
+    /// Run once (see the poll's contract above).  Returns when the next
+    /// run becomes worth it even if no one is blocked on it (`None`: only
+    /// while someone is, or once requested).
+    fn poll(&self, now: T) -> Option<T>;
+
+    /// How many parties are blocked until it runs, now.  The service reads
+    /// it when it decides what to run, so it must be cheap and lock-free
+    /// (one relaxed load).  While it is above 0 the duty is ready from its
+    /// last run on, and worth running the more, the larger it is; a rise
+    /// from 0 is seen when the service next looks, so call
+    /// [`DutyHandleLike::request`] then if it must be seen at once.
+    fn blocked(&self) -> u32 {
+        0
+    }
+}
+
 /// Registers duties and runs them.
 pub trait DutyService: Send + Sync + 'static {
     type Clock: DutyClock;
@@ -116,6 +135,10 @@ pub trait DutyService: Send + Sync + 'static {
         place: DutyPlace,
         poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static,
     ) -> Self::Handle;
+
+    /// Register `duty`: like [`register`](Self::register), and it says
+    /// itself how many are blocked on it ([`Duty::blocked`]).
+    fn register_duty(first: Option<TimeOf<Self>>, place: DutyPlace, duty: impl Duty<TimeOf<Self>>) -> Self::Handle;
 
     /// A future that resolves after `d`: the task suspends meanwhile, and
     /// whoever runs the duties wakes it.
