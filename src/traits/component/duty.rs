@@ -202,9 +202,11 @@ pub trait DutyTaskHost: Send + Sync + 'static {
     fn start(&self, job: DutyJob) -> Result<(), DutyJob>;
 
     /// Run `job` to its end on a stack of its own, blocking this thread:
-    /// for a thread that works for no pool.
-    fn run_blocking(&self, job: DutyJob) {
-        job()
+    /// for a thread that works for no pool.  Gives it back if it cannot
+    /// here (this thread works for a pool that does not take it).
+    fn run_blocking(&self, job: DutyJob) -> Result<(), DutyJob> {
+        job();
+        Ok(())
     }
 
     /// Let others run while this thread waits for a run to end (a run on
