@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 mod common;
 
 use common::fib;
-use cmpth::{DutyOptions, DutyDomain, DutyPlace, DutyRegistry, NoDuties};
+use cmpth::{DutyOptions, DutyDomain, DutyRegistry, NoDuties};
 use cmpth::{
     DispatchPolicy, JoinHandleLike, SchedObserver, Site, SpawnableStackfulTaskSystem, StackfulBuilder,
     StackfulInitSystem, StandardDispatch, Steal, StealOutcome, TaskSources, UltDualSystem,
@@ -167,7 +167,7 @@ fn idle_workers_serve_their_own_registry() {
     let n = Arc::new(AtomicUsize::new(0));
     let n2 = Arc::clone(&n);
     // Long obligation period, so the keeper leaves it to idle workers.
-    let d = <PrivateDuties as cmpth::DutyService>::duty(Duration::from_micros(200), Duration::from_micros(200), DutyPlace::Anywhere, move || {
+    let d = <PrivateDuties as cmpth::DutyService>::duty(Duration::from_micros(200), Duration::from_micros(200), move || {
         n2.fetch_add(1, Ordering::Relaxed);
         true
     });
