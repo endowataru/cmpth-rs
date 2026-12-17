@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    Duty, DutyDomain, DutyHandleLike, DutyOptions, DutyPlace, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
+    Duty, DutyDomain, DutyHandleLike, DutyOptions, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
     StackfulBuilder, StackfulInitSystem, StdClock,
 };
 
@@ -86,7 +86,7 @@ fn yield_runs_ready_duties() {
     let f2 = Arc::clone(&flag);
     // Ready at once while a task waits.
     let work = Arc::new(SetFlag { flag: Arc::clone(&f2), blocked: AtomicU32::new(0) });
-    let d = <SlowKeeperDuties as DutyService>::register_duty(None, DutyPlace::Anywhere, SharedWork(Arc::clone(&work)));
+    let d = <SlowKeeperDuties as DutyService>::register_duty(None, SharedWork(Arc::clone(&work)));
     let t0 = Instant::now();
     let d2 = Arc::clone(&work);
     Sys::builder().workers(2).run(move || {
@@ -144,7 +144,7 @@ fn self_waking_block_on_runs_ready_duties() {
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&flag);
     let work = Arc::new(SetFlag { flag: Arc::clone(&f2), blocked: AtomicU32::new(0) });
-    let d = <SlowKeeperDuties as DutyService>::register_duty(None, DutyPlace::Anywhere, SharedWork(Arc::clone(&work)));
+    let d = <SlowKeeperDuties as DutyService>::register_duty(None, SharedWork(Arc::clone(&work)));
     let t0 = Instant::now();
     let d2 = Arc::clone(&work);
     Sys::builder().workers(2).run(move || {

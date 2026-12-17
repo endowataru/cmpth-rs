@@ -43,16 +43,6 @@ pub trait DutyClock: Send + Sync + 'static {
     fn now() -> Self::Time;
 }
 
-/// Where a duty's `poll` may run.  Transitional: a poll that may block
-/// breaks the contract above, and work that waits belongs in a task.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DutyPlace {
-    /// Any thread, including a worker's idle loop.
-    Anywhere,
-    /// The service's own thread only: `poll` may block it (briefly).
-    Keeper,
-}
-
 /// A registered duty; dropping it unregisters it, and its `poll` never runs
 /// again after the drop returns.
 pub trait DutyHandleLike: DutyWaitHint + Send + Sync + 'static {
@@ -127,25 +117,22 @@ pub trait DutyService: Send + Sync + 'static {
     /// Register `poll`: it becomes worth running at `first` (`None`: once
     /// requested), then at what each run returns (`None`: once requested).
     /// It gets the current time.
-    fn register(
-        first: Option<TimeOf<Self>>,
-        place: DutyPlace,
-        poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static,
-    ) -> Self::Handle;
+    fn register(first: Option<TimeOf<Self>>, poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static) -> Self::Handle;
 
     /// Register a duty whose `poll` may wait (block, or suspend the task
     /// it runs on: transport operations, locks, [`sleep`](Self::sleep)),
     /// breaking the poll's contract above on that point only.  It runs only
     /// on the service's own threads, never on a worker of a pool, and
-    /// while it waits the service's other duties keep running.  Code on a
-    /// system registers it through
-    /// [`WaitingDutySystem::register_waiting`](crate::traits::WaitingDutySystem::register_waiting),
-    /// which makes the poll a task that suspends instead of blocking.
+    /// while it waits the service's other duties keep running.  Here the
+    /// run blocks the service's thread; code on a system registers it
+    /// through
+    /// [`WaitingDutySystem::register_waiting`](crate::traits::WaitingDutySystem::register_waiting)
+    /// instead, which makes the run a task that suspends.
     fn register_waiting(first: Option<TimeOf<Self>>, poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static) -> Self::Handle;
 
     /// Register `duty`: like [`register`](Self::register), and it says
     /// itself how many are blocked on it ([`Duty::blocked`]).
-    fn register_duty(first: Option<TimeOf<Self>>, place: DutyPlace, duty: impl Duty<TimeOf<Self>>) -> Self::Handle;
+    fn register_duty(first: Option<TimeOf<Self>>, duty: impl Duty<TimeOf<Self>>) -> Self::Handle;
 
     /// A future that resolves after `d`: the task suspends meanwhile, and
     /// whoever runs the duties wakes it.
@@ -153,19 +140,19 @@ pub trait DutyService: Send + Sync + 'static {
 
     /// A [`PeriodicDuty`]: `poll` runs at least every `period` (backing
     /// off up to `max_period` while it returns false, i.e. did nothing).
-    fn duty(period: Duration, max_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> PeriodicDuty<Self>
+    fn duty(period: Duration, max_period: Duration, poll: impl Fn() -> bool + Send + Sync + 'static) -> PeriodicDuty<Self>
     where
         Self: Sized,
     {
-        PeriodicDuty::new(Some((period, max_period)), place, poll)
+        PeriodicDuty::new(Some((period, max_period)), poll)
     }
 
     /// A [`PeriodicDuty`] that runs only at its deadline.
-    fn on_demand(place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> PeriodicDuty<Self>
+    fn on_demand(poll: impl Fn() -> bool + Send + Sync + 'static) -> PeriodicDuty<Self>
     where
         Self: Sized,
     {
-        PeriodicDuty::new(None, place, poll)
+        PeriodicDuty::new(None, poll)
     }
 }
 
@@ -287,7 +274,23 @@ impl<D: DutyService> PState<D> {
 
 impl<D: DutyService> PeriodicDuty<D> {
     /// `period`: `Some((period, max_period))` for an obligation.
-    pub fn new(period: Option<(Duration, Duration)>, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+    pub fn new(period: Option<(Duration, Duration)>, poll: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self::with_register(period, poll, |first, run| D::register(first, run))
+    }
+
+    /// [`new`](Self::new) with `poll` allowed to wait (see
+    /// [`DutyService::register_waiting`]).
+    pub fn waiting(period: Option<(Duration, Duration)>, poll: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self::with_register(period, poll, |first, run| D::register_waiting(first, run))
+    }
+
+    /// [`new`](Self::new), registered by `register` (given the first run
+    /// time and the run).
+    pub fn with_register(
+        period: Option<(Duration, Duration)>,
+        poll: impl Fn() -> bool + Send + Sync + 'static,
+        register: impl FnOnce(Option<TimeOf<D>>, PeriodicRun<D>) -> D::Handle,
+    ) -> Self {
         let base = D::Clock::now();
         let (min, max) = match period {
             Some((p, m)) => {
@@ -306,7 +309,7 @@ impl<D: DutyService> PeriodicDuty<D> {
             idle_polls: AtomicU32::new(0),
         });
         let s = Arc::clone(&state);
-        let handle = D::register(state.due(), place, move |now| s.run(now, &poll));
+        let handle = register(state.due(), Box::new(move |now| s.run(now, &poll)));
         // An obligation stands for parties elsewhere that may be blocked on
         // it (other processes waiting on this one's progress).
         handle.blocked_hint(u32::from(period.is_some()));
@@ -320,6 +323,9 @@ impl<D: DutyService> PeriodicDuty<D> {
         }
     }
 }
+
+/// One run of a [`PeriodicDuty`], as registered.
+pub type PeriodicRun<D> = Box<dyn FnMut(TimeOf<D>) -> Option<TimeOf<D>> + Send>;
 
 /// A registered [`PeriodicDuty`]: the interface code that keeps a resource
 /// progressing uses.
