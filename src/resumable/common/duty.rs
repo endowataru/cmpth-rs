@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use crate::traits::{AsyncWaitingDuty, Duty, DutyClock, DutyHandleLike, DutyRequesterLike, DutyService, DutyStats, DutyWaitHint, SyncWaitingDuty, TimeOf};
+use crate::traits::{AsyncWaitingDuty, Duty, DutyClock, DutyJob, DutyTaskHost, DutyHandleLike, DutyRequesterLike, DutyService, DutyStats, DutyWaitHint, SyncWaitingDuty, TimeOf};
 
 /// "Never" as a time.
 const NEVER: u64 = u64::MAX;
@@ -182,9 +182,11 @@ struct Inner {
     /// Its run may wait ([`SyncWaitingDuty`]): the keeper runs it outside
     /// the registry's lock ...
     waits: bool,
-    /// ... flagged here meanwhile (set under the lock), so that a drop
-    /// waits for the run to end.
+    /// ... flagged here from its start to its end (set under the lock),
+    /// so that it does not start twice and a drop waits for the run to end.
     running: AtomicBool,
+    /// Where its runs get a stack of their own.
+    host: Option<Box<dyn DutyTaskHost>>,
     /// An [`AsyncWaitingDuty`]'s run is suspended: it becomes runnable
     /// only when its waker fires (or as requested).
     pending: AtomicBool,
@@ -225,6 +227,9 @@ impl Inner {
     /// When the keeper should run it: once the blocked parties' lost time
     /// since it became ready exceeds the poll's and the keeper's cost.
     fn due(&self) -> u64 {
+        if self.running.load(Ordering::Relaxed) {
+            return NEVER;
+        }
         let ready = self.ready();
         if ready == NEVER {
             return NEVER;
@@ -239,6 +244,9 @@ impl Inner {
 
     /// When a worker that loses nothing by it may run it.
     fn half_due(&self) -> u64 {
+        if self.running.load(Ordering::Relaxed) {
+            return NEVER;
+        }
         self.ready()
     }
 
@@ -320,9 +328,13 @@ impl<C> Drop for DutyHandle<C> {
             home.pulls.fetch_sub(1, Ordering::Relaxed);
         }
         drop(reg);
-        // A waiting duty's run in progress: no poll after the drop returns.
+        // A waiting duty's run in progress: none after the drop returns.
+        // (The run may need this very worker: yield the way its host says.)
         while self.0.running.load(Ordering::Acquire) {
-            std::thread::yield_now();
+            match &self.0.host {
+                Some(h) => h.yield_now(),
+                None => std::thread::yield_now(),
+            }
         }
     }
 }
@@ -415,6 +427,10 @@ pub struct DutyRegistry {
     timed: AtomicBool,
     /// ... and wakes up at this time.
     timed_until: AtomicU64,
+    /// Pools' seats offered to the keeper, earliest first.
+    seats: Mutex<std::collections::VecDeque<Arc<dyn KeeperSeat>>>,
+    /// `seats` is not empty.
+    seat_offered: AtomicBool,
     /// `None`: read from the environment on first use.
     init: Option<DutyOptions>,
     options: OnceLock<DutyOptions>,
@@ -437,6 +453,8 @@ impl DutyRegistry {
             planned: AtomicU64::new(NEVER),
             timed: AtomicBool::new(false),
             timed_until: AtomicU64::new(NEVER),
+            seats: Mutex::new(std::collections::VecDeque::new()),
+            seat_offered: AtomicBool::new(false),
             init,
             options: OnceLock::new(),
         }
@@ -456,18 +474,22 @@ impl DutyRegistry {
     /// [`DutyService::register`] in this registry, on clock `C`.
     pub fn register<C: RegistryClock, D: Duty<Time = C::Time>>(&'static self, first: Option<C::Time>, duty: D) -> DutyHandle<C> {
         let w = RunWork::<C, _>(Plain(duty), PhantomData);
+        timers();
         DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::Plain), PhantomData)
     }
 
-    /// [`DutyService::register_sync_waiting`] in this registry, on clock
-    /// `C`.
+    /// [`DutyService::register_sync_waiting_in`] in this registry, on
+    /// clock `C`.
     pub fn register_sync_waiting<C: RegistryClock, D: SyncWaitingDuty<Time = C::Time>>(
         &'static self,
         first: Option<C::Time>,
         duty: D,
+        host: impl DutyTaskHost,
     ) -> DutyHandle<C> {
         let w = RunWork::<C, _>(Waiting(duty), PhantomData);
-        DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::SyncWaiting), PhantomData)
+        timers();
+        let i = self.register_full(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::SyncWaiting, Some(Box::new(host)));
+        DutyHandle(i, PhantomData)
     }
 
     /// [`DutyService::register_async_waiting`] in this registry, on clock
@@ -482,10 +504,24 @@ impl DutyRegistry {
         // which takes that lock again and hung: register it now.
         timers();
         let w = AsyncWork::<C, D> { duty: Arc::new(duty), fut: UnsafeCell::new(None), _c: PhantomData };
+        // A run may sleep, under a registry's lock: the timers' duty must
+        // not be registered then (that takes the process-wide one's lock).
+        timers();
         DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::AsyncWaiting), PhantomData)
     }
 
     fn register_ns(&'static self, first: Option<u64>, work: Box<dyn Work>, pulls: bool, kind: Kind) -> Arc<Inner> {
+        self.register_full(first, work, pulls, kind, None)
+    }
+
+    fn register_full(
+        &'static self,
+        first: Option<u64>,
+        work: Box<dyn Work>,
+        pulls: bool,
+        kind: Kind,
+        host: Option<Box<dyn DutyTaskHost>>,
+    ) -> Arc<Inner> {
         let ready = first.unwrap_or(NEVER);
         let inner = Arc::new_cyclic(|me| Inner {
             home: self,
@@ -493,6 +529,7 @@ impl DutyRegistry {
             pulls,
             waits: kind == Kind::SyncWaiting,
             running: AtomicBool::new(false),
+            host,
             pending: AtomicBool::new(false),
             waker: (kind == Kind::AsyncWaiting).then(|| Waker::from(Arc::new(DutyWaker(me.clone())))),
             ready: AtomicU64::new(ready),
@@ -548,8 +585,12 @@ impl<D: DutyDomain> DutyService for D {
         D::registry().register::<D::Clock, _>(first, duty)
     }
 
-    fn register_sync_waiting(first: Option<TimeOf<D>>, duty: impl SyncWaitingDuty<Time = TimeOf<D>>) -> DutyHandle<D::Clock> {
-        D::registry().register_sync_waiting::<D::Clock, _>(first, duty)
+    fn register_sync_waiting_in(
+        first: Option<TimeOf<D>>,
+        duty: impl SyncWaitingDuty<Time = TimeOf<D>>,
+        host: impl DutyTaskHost,
+    ) -> DutyHandle<D::Clock> {
+        D::registry().register_sync_waiting::<D::Clock, _>(first, duty, host)
     }
 
     fn register_async_waiting(first: Option<TimeOf<D>>, duty: impl AsyncWaitingDuty<Time = TimeOf<D>>) -> DutyHandle<D::Clock> {
@@ -605,16 +646,14 @@ pub(crate) fn now_ns() -> u64 {
     epoch().elapsed().as_nanos() as u64
 }
 
-fn ns(d: Duration) -> u64 {
+pub(crate) fn ns(d: Duration) -> u64 {
     d.as_nanos().min(NEVER as u128 - 1) as u64
 }
 
 /// `i` may be due earlier than planned: tell idle workers and the keeper.
 fn replan(i: &Inner) {
     let r = i.home;
-    if !i.waits {
-        r.half_due.fetch_min(i.half_due(), Ordering::Relaxed);
-    }
+    r.half_due.fetch_min(i.half_due(), Ordering::Relaxed);
     // A parked worker's deadline only moves when it wakes: the keeper
     // covers anything earlier.  The fence pairs with the keeper's: either
     // it sees our due time or we see its plan.
@@ -656,10 +695,99 @@ fn run(d: &Inner, by_keeper: bool) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Start a run of the waiting duty `d`, `d.running` set: as a task of the
+/// pool the calling thread works for (a worker, or the keeper in its
+/// seat), else, if `may_block`, on a stack of its own on this thread
+/// until it ends.  Returns whether it started; if not, `running` is
+/// cleared again.
+fn start_sync(d: &Arc<Inner>, by_keeper: bool, may_block: bool) -> bool {
+    let host = d.host.as_deref().expect("a waiting duty has a host");
+    let d2 = Arc::clone(d);
+    let job: DutyJob = Box::new(move || {
+        run(&d2, by_keeper);
+        d2.running.store(false, Ordering::Release);
+        replan(&d2);
+    });
+    match host.start(job) {
+        Ok(()) => true,
+        Err(job) if may_block => {
+            host.run_blocking(job);
+            true
+        }
+        Err(job) => {
+            drop(job);
+            d.running.store(false, Ordering::Release);
+            false
+        }
+    }
+}
+
+/// A pool's seat for the keeper: sitting in it, the keeper is a worker of
+/// that pool that runs only its duty tasks (and the registry's duties).
+pub(crate) trait KeeperSeat: Send + Sync {
+    /// On the keeper thread: work in the pool, calling
+    /// [`DutyRegistry::keep_round`] with the seat until the pool closes it.
+    fn sit(&self, reg: &'static DutyRegistry);
+}
+
+/// What the keeper sees of the seat it sits in.
+pub(crate) trait SeatRound {
+    /// Since when the pool's duty queue has tasks (`NEVER`: since its last
+    /// run of them).
+    fn tasks_ready_at(&self) -> u64;
+    /// Run the pool's duty tasks until its duty queue is empty.
+    fn run_tasks(&self);
+}
+
 impl DutyRegistry {
     fn update_half_due(&self, duties: &[Arc<Inner>]) {
-        let h = duties.iter().filter(|d| !d.waits).map(|d| d.half_due()).min().unwrap_or(NEVER);
+        let h = duties.iter().map(|d| d.half_due()).min().unwrap_or(NEVER);
         self.half_due.store(h, Ordering::Relaxed);
+    }
+
+    /// Offer the keeper a seat in a pool.  It sits in one at a time: in
+    /// the earliest offered of the pools still open, once it left the one
+    /// it sits in.
+    pub(crate) fn offer_seat(&self, s: Arc<dyn KeeperSeat>) {
+        let mut g = self.seats.lock().unwrap();
+        g.push_back(s);
+        self.seat_offered.store(true, Ordering::Release);
+        drop(g);
+        self.wake_keeper();
+    }
+
+    /// Take back an offered seat; false if the keeper took it already.
+    pub(crate) fn withdraw_seat(&self, s: *const ()) -> bool {
+        let mut g = self.seats.lock().unwrap();
+        let Some(i) = g.iter().position(|x| std::ptr::eq(Arc::as_ptr(x) as *const (), s)) else { return false };
+        g.remove(i);
+        self.seat_offered.store(!g.is_empty(), Ordering::Relaxed);
+        true
+    }
+
+    fn take_seat(&self) -> Option<Arc<dyn KeeperSeat>> {
+        if !self.seat_offered.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut g = self.seats.lock().unwrap();
+        let s = g.pop_front();
+        self.seat_offered.store(!g.is_empty(), Ordering::Relaxed);
+        s
+    }
+
+    /// Wake the keeper (to look at its seat, or at a new due time).
+    pub(crate) fn wake_keeper(&self) {
+        if let Some(k) = self.keeper.get() {
+            k.unpark();
+        }
+    }
+
+    /// Wake the keeper if it plans to look later than `at`.
+    pub(crate) fn wake_keeper_by(&self, at: u64) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if at < self.planned.load(Ordering::Relaxed) {
+            self.wake_keeper();
+        }
     }
 
     /// The keeper thread.
@@ -678,71 +806,102 @@ impl DutyRegistry {
             sys::background();
         }
         loop {
-            // Until the plan below is stored, any replan unparks us.  The
-            // fence pairs with `replan`'s: either it sees this or we see the
-            // due time it stored.
-            self.planned.store(NEVER, Ordering::Relaxed);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            let mut waiting = Vec::new();
-            let (next, pulled) = {
-                let reg = self.reg.lock().unwrap();
-                let now = now_ns();
-                // Due times of the duties only the keeper runs, and of the
-                // others, which a timed parked worker may cover.
-                let (mut mine, mut any, mut pulled) = (NEVER, NEVER, false);
-                for d in reg.iter() {
-                    if d.waits {
-                        // Ours alone: run it once ready, after the lock.
-                        let ready = d.half_due();
-                        if now >= ready {
-                            d.running.store(true, Ordering::Relaxed);
-                            waiting.push(Arc::clone(d));
-                        } else {
-                            mine = mine.min(ready);
-                        }
-                        continue;
+            match self.take_seat() {
+                Some(seat) => seat.sit(self),
+                None => self.keep_round(None),
+            }
+        }
+    }
+
+    /// One round of the keeper: run what is due, then wait for what is
+    /// next.  `seat`: the pool it sits in, whose duty tasks it runs once
+    /// they waited the keeper's cost (idle workers of the pool take them
+    /// at once).  Returns early when a seat is offered.
+    pub(crate) fn keep_round(&'static self, seat: Option<&dyn SeatRound>) {
+        // Until the plan below is stored, any replan unparks us.  The
+        // fence pairs with `replan`'s: either it sees this or we see the
+        // due time it stored.
+        self.planned.store(NEVER, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let mut waiting = Vec::new();
+        let mut tasks = false;
+        let (next, pulled) = {
+            let reg = self.reg.lock().unwrap();
+            let now = now_ns();
+            // Due times of the duties only the keeper runs, and of the
+            // others, which a timed parked worker may cover.
+            let (mut mine, mut any, mut pulled) = (NEVER, NEVER, false);
+            for d in reg.iter() {
+                if d.waits {
+                    // Start it once ready, after the lock.
+                    let ready = d.half_due();
+                    if now >= ready {
+                        d.running.store(true, Ordering::Relaxed);
+                        d.ready.store(NEVER, Ordering::Relaxed);
+                        waiting.push(Arc::clone(d));
+                    } else {
+                        mine = mine.min(ready);
                     }
-                    let mut due = d.due();
+                    continue;
+                }
+                let mut due = d.due();
+                if now >= due {
+                    run(d, true);
+                    due = d.due();
+                }
+                pulled |= d.pulled() != 0;
+                any = any.min(due);
+            }
+            self.update_half_due(&reg);
+            if let Some(s) = seat {
+                let t = s.tasks_ready_at();
+                if t != NEVER {
+                    let due = t.saturating_add(ns(self.options().keeper_cost));
                     if now >= due {
-                        run(d, true);
-                        due = d.due();
+                        tasks = true;
+                    } else {
+                        mine = mine.min(due);
                     }
-                    pulled |= d.pulled() != 0;
-                    any = any.min(due);
                 }
-                self.update_half_due(&reg);
-                let until = self.timed_until.load(Ordering::Relaxed);
-                if self.timed.load(Ordering::Acquire) && any >= until && until != NEVER {
-                    // Covered: look again only if the worker fails to renew.
-                    any = until.saturating_add(TIMED_SLACK);
-                }
-                let next = if waiting.is_empty() { mine.min(any) } else { 0 };
-                self.planned.store(next, Ordering::Relaxed);
-                (next, pulled)
-            };
-            if !waiting.is_empty() {
-                for d in waiting {
-                    run(&d, true);
-                    d.running.store(false, Ordering::Release);
-                }
-                continue;
             }
-            if pulled && next.saturating_sub(now_ns()) <= KEEPER_SPIN_MAX {
-                // Someone is blocked on a duty, and it is due in less than
-                // a sleep's timer resolves: stay awake, yielding the CPU,
-                // until the plan is due.
-                while now_ns() < next {
-                    std::thread::yield_now();
-                }
-                continue;
+            let until = self.timed_until.load(Ordering::Relaxed);
+            if self.timed.load(Ordering::Acquire) && any >= until && until != NEVER {
+                // Covered: look again only if the worker fails to renew.
+                any = until.saturating_add(TIMED_SLACK);
             }
-            // A replan between the store above and the park unparks us
-            // first, and `park` then returns at once.
-            if next == NEVER {
-                std::thread::park();
-            } else {
-                std::thread::park_timeout(Duration::from_nanos(next.saturating_sub(now_ns()).max(1000)));
+            let next = if waiting.is_empty() && !tasks { mine.min(any) } else { 0 };
+            self.planned.store(next, Ordering::Relaxed);
+            (next, pulled)
+        };
+        if !waiting.is_empty() || tasks {
+            for d in &waiting {
+                start_sync(d, true, true);
             }
+            // In a seat, the runs just started are duty tasks of its pool:
+            // run them (and any others waiting) now.
+            if let Some(s) = seat {
+                s.run_tasks();
+            }
+            return;
+        }
+        if seat.is_none() && self.seat_offered.load(Ordering::Relaxed) {
+            return;
+        }
+        if pulled && next.saturating_sub(now_ns()) <= KEEPER_SPIN_MAX {
+            // Someone is blocked on a duty, and it is due in less than
+            // a sleep's timer resolves: stay awake, yielding the CPU,
+            // until the plan is due.
+            while now_ns() < next {
+                std::thread::yield_now();
+            }
+            return;
+        }
+        // A replan between the store above and the park unparks us
+        // first, and `park` then returns at once.
+        if next == NEVER {
+            std::thread::park();
+        } else {
+            std::thread::park_timeout(Duration::from_nanos(next.saturating_sub(now_ns()).max(1000)));
         }
     }
 
@@ -769,12 +928,23 @@ impl DutyRegistry {
         }
         let Ok(reg) = self.reg.try_lock() else { return };
         // The ready ones, most valuable first; seldom more than a few.
-        let mut ready: Vec<&Arc<Inner>> = reg.iter().filter(|d| !d.waits && now >= d.half_due()).collect();
+        let mut ready: Vec<&Arc<Inner>> = reg.iter().filter(|d| now >= d.half_due()).collect();
         if ready.len() > 1 {
             ready.sort_by_key(|d| std::cmp::Reverse(d.value()));
         }
         for d in ready {
-            run(d, false);
+            if d.waits {
+                // Started as a task of this worker's pool, if it takes
+                // duty tasks; it runs when a worker is idle, or the keeper
+                // takes it.
+                d.running.store(true, Ordering::Relaxed);
+                let r = d.ready.swap(NEVER, Ordering::Relaxed);
+                if !start_sync(d, false, false) {
+                    d.ready.fetch_min(r, Ordering::Relaxed);
+                }
+            } else {
+                run(d, false);
+            }
         }
         self.update_half_due(&reg);
     }

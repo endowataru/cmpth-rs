@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use crate::traits::component::duty::{DutyBase, DutyService, PeriodicDuty, PeriodicToucher, SyncWaitingDuty};
+use crate::traits::component::duty::{DutyJob, DutyService, DutyTaskHost, PeriodicDuty, PeriodicToucher, SyncWaitingDuty};
 
 /// A system's duty service: where code running on the system registers
 /// its duties, and which duties the system's idle workers run.
@@ -29,11 +29,14 @@ pub trait DutySystem: 'static {
 }
 
 /// Duties whose run may wait ([`SyncWaitingDuty`]), on a system: each run
-/// gets a stack of its own, the root task of a one-worker pool of the
-/// system on the service's own thread, so its waits (`block_on`, the
-/// system's locks, [`DutySystem::sleep`]) suspend it, and that worker runs
-/// the service's other duties meanwhile.  On [`OsSystem`](crate::OsSystem),
-/// which has no tasks, the run blocks the service's thread instead.
+/// is a task of the system, with a stack of its own, so its waits
+/// (`block_on`, the system's locks, [`DutySystem::sleep`]) suspend it and
+/// the other duties keep running meanwhile.  A run starts as a task of the
+/// pool whose worker (or whose keeper seat) found it ready, and any worker
+/// of that pool resumes it; found by a thread that works for no pool, it
+/// is the root task of a one-worker pool of the system on that thread.  On
+/// [`OsSystem`](crate::OsSystem), which has no tasks, the run blocks the
+/// service's thread instead.
 pub trait WaitingDutySystem: DutySystem {
     fn register_sync_waiting(first: Option<DutyTimeOf<Self>>, duty: impl SyncWaitingDuty<Time = DutyTimeOf<Self>>) -> DutyHandleOf<Self>;
 
@@ -48,32 +51,27 @@ pub trait WaitingDutySystem: DutySystem {
     }
 }
 
-/// A [`SyncWaitingDuty`] whose every run is the root task of a one-worker
-/// pool of `S`.  Shared with the run's task: `run` takes a `'static`
-/// closure.
-struct InPool<S, D>(std::sync::Arc<D>, PhantomData<fn() -> S>);
+/// The pools of `S` as the host of a duty's runs.
+struct PoolHost<S>(PhantomData<fn() -> S>);
 
-impl<S: 'static, D: DutyBase> DutyBase for InPool<S, D> {
-    type Time = D::Time;
-    const HAS_NUM_BLOCKED: bool = D::HAS_NUM_BLOCKED;
-
-    #[inline]
-    fn num_blocked(&self) -> u32 {
-        self.0.num_blocked()
+impl<S: crate::traits::StackfulInitSystem + crate::traits::SpawnableStackfulTaskSystem + 'static> DutyTaskHost for PoolHost<S> {
+    fn start(&self, job: DutyJob) -> Result<(), DutyJob> {
+        S::start_duty_task(job)
     }
-}
 
-impl<S: crate::traits::StackfulInitSystem + 'static, D: SyncWaitingDuty> SyncWaitingDuty for InPool<S, D> {
-    fn run(&self, now: D::Time) -> Option<D::Time> {
+    fn run_blocking(&self, job: DutyJob) {
         use crate::traits::StackfulBuilder;
-        let d = std::sync::Arc::clone(&self.0);
-        S::builder().workers(1).run(move || d.run(now))
+        S::builder().workers(1).run(job)
+    }
+
+    fn yield_now(&self) {
+        S::yield_now()
     }
 }
 
-impl<S: DutySystem + crate::traits::StackfulInitSystem> WaitingDutySystem for S {
+impl<S: DutySystem + crate::traits::StackfulInitSystem + crate::traits::SpawnableStackfulTaskSystem> WaitingDutySystem for S {
     fn register_sync_waiting(first: Option<DutyTimeOf<Self>>, duty: impl SyncWaitingDuty<Time = DutyTimeOf<Self>>) -> DutyHandleOf<Self> {
-        S::Duties::register_sync_waiting(first, InPool::<S, _>(std::sync::Arc::new(duty), PhantomData))
+        S::Duties::register_sync_waiting_in(first, duty, PoolHost::<S>(PhantomData))
     }
 }
 

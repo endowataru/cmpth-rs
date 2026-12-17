@@ -66,6 +66,7 @@ where
         task_pool: S::Pool::new_pool(num_workers, 0),
         async_task_pool: S::AsyncPool::new_pool(num_workers, S::ASYNC_POOL_SIZE),
         recursion_pool: S::RecursionPool::new(num_workers, recursion_pool_threshold::<S>()),
+        duty: Default::default(),
     });
     for w in shared.workers.iter() {
         w.bind_scheduler(Arc::as_ptr(&shared));

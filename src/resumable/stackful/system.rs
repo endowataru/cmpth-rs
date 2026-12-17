@@ -232,6 +232,10 @@ where
     fn builder() -> Self::Builder {
         crate::resumable::stackful::init::StackfulBuilderImpl::new()
     }
+
+    fn start_duty_task(job: crate::traits::component::duty::DutyJob) -> Result<(), crate::traits::component::duty::DutyJob> {
+        crate::resumable::stackful::duty_seat::start_duty_task::<S>(job)
+    }
 }
 
 /// Empty bundle: `SpawnableStackfulTaskSystem` is implemented directly (via `UltConfig`'s

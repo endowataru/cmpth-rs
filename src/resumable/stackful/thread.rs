@@ -188,6 +188,38 @@ where
     }
 }
 
+/// Start `f` as a detached task whose wakes go to `queue`, by pushing it
+/// there unstarted (no context switch: `S::Ctx::make_context` prepares
+/// its context, as for a `parallel_call` branch).  Whoever pops it from
+/// `queue` starts it.
+pub(crate) fn spawn_detached_into<S, F>(f: F, queue: *const S::ExternalQueue)
+where
+    S: StackfulSchedulerSystem,
+    S::Worker: ContextSwitcher<S> + DescWorkerOps<S>,
+    F: FnOnce() + Send + 'static,
+    <S as PoolSystem>::Desc: StackfulTaskDesc,
+{
+    use crate::resumable::common::external_queue::ExternalWakeQueue;
+    let wk = <S::Worker as WorkerOps<S>>::current().expect("cmpth: spawn_detached_into called outside a worker");
+    let mut token = wk.alloc_task(true);
+    token.commit_as_ctx();
+    token.set_external_queue(queue);
+    let stack_top = token.as_desc().stack_top() as usize;
+    let (f_ptr, result_ptr) = branch_layout::<F, ()>(stack_top);
+    let exec_top = align_down(f_ptr as usize, 16) as *mut u8;
+    unsafe { f_ptr.write(f) };
+    let ctx = unsafe { S::Ctx::make_context(exec_top, branch_entry::<S, F, ()>, std::ptr::null_mut()) };
+    token.set_ctx(ctx.0);
+    let desc = token.desc();
+    // The handle first, so that dropping it after the push detaches (or,
+    // if the task already ended elsewhere, reclaims it).
+    let handle = JoinHandle::<S, ()> { desc, result_ptr, result_drop: drop_stack_result::<()>, _marker: PhantomData };
+    // SAFETY: `queue` is the external queue of the pool `wk` works for,
+    // alive as long as the pool.
+    unsafe { &*queue }.push(token);
+    drop(handle);
+}
+
 /// [`EntryFn`](crate::traits::stackful::EntryFn) for a `parallel_call`
 /// branch that got stolen: the first (and only) time this context is ever
 /// switched into. Runs on the destination stack *after* the generic
