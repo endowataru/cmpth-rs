@@ -133,6 +133,16 @@ pub trait DutyService: Send + Sync + 'static {
         poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static,
     ) -> Self::Handle;
 
+    /// Register a duty whose `poll` may wait (block, or suspend the task
+    /// it runs on: transport operations, locks, [`sleep`](Self::sleep)),
+    /// breaking the poll's contract above on that point only.  It runs only
+    /// on the service's own threads, never on a worker of a pool, and
+    /// while it waits the service's other duties keep running.  Code on a
+    /// system registers it through
+    /// [`WaitingDutySystem::register_waiting`](crate::traits::WaitingDutySystem::register_waiting),
+    /// which makes the poll a task that suspends instead of blocking.
+    fn register_waiting(first: Option<TimeOf<Self>>, poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static) -> Self::Handle;
+
     /// Register `duty`: like [`register`](Self::register), and it says
     /// itself how many are blocked on it ([`Duty::blocked`]).
     fn register_duty(first: Option<TimeOf<Self>>, place: DutyPlace, duty: impl Duty<TimeOf<Self>>) -> Self::Handle;

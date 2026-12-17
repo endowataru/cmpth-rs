@@ -27,6 +27,29 @@ pub trait DutySystem: 'static {
     }
 }
 
+/// Duties whose `poll` may wait ([`DutyService::register_waiting`]), on
+/// a system: each run is the root task of a one-worker pool of the system
+/// on the service's own thread, so its waits (`block_on`, the system's
+/// locks, [`DutySystem::sleep`]) suspend it, and that worker runs the
+/// service's other duties meanwhile.  On [`OsSystem`](crate::OsSystem),
+/// which has no tasks, the run blocks the service's thread instead.
+pub trait WaitingDutySystem: DutySystem {
+    fn register_waiting(first: Option<DutyTimeOf<Self>>, poll: impl FnMut(DutyTimeOf<Self>) -> Option<DutyTimeOf<Self>> + Send + 'static) -> DutyHandleOf<Self>;
+}
+
+impl<S: DutySystem + crate::traits::StackfulInitSystem> WaitingDutySystem for S {
+    fn register_waiting(first: Option<DutyTimeOf<Self>>, mut poll: impl FnMut(DutyTimeOf<Self>) -> Option<DutyTimeOf<Self>> + Send + 'static) -> DutyHandleOf<Self> {
+        use crate::traits::StackfulBuilder;
+        S::Duties::register_waiting(first, move |now| S::builder().workers(1).run(|| poll(now)))
+    }
+}
+
+impl WaitingDutySystem for crate::OsSystem {
+    fn register_waiting(first: Option<DutyTimeOf<Self>>, poll: impl FnMut(DutyTimeOf<Self>) -> Option<DutyTimeOf<Self>> + Send + 'static) -> DutyHandleOf<Self> {
+        Self::Duties::register_waiting(first, poll)
+    }
+}
+
 /// The handle of a duty of system `S` registered with
 /// [`DutyService::register`] or [`DutyService::register_duty`].
 pub type DutyHandleOf<S> = <<S as DutySystem>::Duties as DutyService>::Handle;
