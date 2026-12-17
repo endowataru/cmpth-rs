@@ -59,9 +59,14 @@ impl<S: crate::traits::StackfulInitSystem + crate::traits::SpawnableStackfulTask
         S::start_duty_task(job)
     }
 
-    fn run_blocking(&self, job: DutyJob) {
+    fn run_blocking(&self, job: DutyJob) -> Result<(), DutyJob> {
         use crate::traits::StackfulBuilder;
-        S::builder().workers(1).run(job)
+        // A pool of `S` cannot start on a thread that works for one.
+        if S::on_worker() {
+            return Err(job);
+        }
+        S::builder().workers(1).run(job);
+        Ok(())
     }
 
     fn yield_now(&self) {
