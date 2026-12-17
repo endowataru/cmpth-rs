@@ -33,8 +33,8 @@ pub use component::stackful::{
     Context, ContextPolicy, HandoffTaskDesc, Poller, StackfulResumable, Transfer,
 };
 pub use system::block_on::BlockOnSystem;
-pub use component::duty::{Duty, DutyClock, DutyHandleLike, DutyLike, DutyPlace, DutyRequesterLike, DutyWaitHint, DutyService, DutyStats, DutyToucherLike, PeriodicDuty, PeriodicToucher, PeriodicWaiter, TimeOf};
-pub use system::duty::{DutyHandleOf, DutyOf, DutySystem, DutyTimeOf, DutyToucherOf, DutyWaiterOf};
+pub use component::duty::{Duty, DutyClock, DutyHandleLike, DutyLike, DutyPlace, DutyRequesterLike, DutyWaitHint, DutyService, DutyStats, DutyToucherLike, PeriodicDuty, PeriodicToucher, TimeOf};
+pub use system::duty::{DutyHandleOf, DutyOf, DutySystem, DutyTimeOf, DutyToucherOf};
 pub use system::bundle::StackfulTaskSystem;
 pub use system::delegation::{Delegator, DelegatorRun, DelegationSystem, FavorPosting, FavorServing, PostConfig, PostDelegatorOf, PostFavor, PostingSystem};
 pub use system::nesting::NestableSystem;

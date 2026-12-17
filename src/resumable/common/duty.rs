@@ -7,8 +7,8 @@
 //! 1. a worker that loses nothing by it: an idle worker, at the points
 //!    where its idle policy already does something slow (yields its
 //!    thread, or goes to sleep), or a task's `yield_now`; the duties ready
-//!    there run in order of value, the parties blocked on each (its
-//!    waiters, [`DutyWaitHint::blocked_hint`] and [`Duty::blocked`]) per
+//!    there run in order of value, the parties blocked on each
+//!    ([`Duty::blocked`] and [`DutyWaitHint::blocked_hint`]) per
 //!    nanosecond of its measured cost;
 //! 2. the keeper, a thread that runs a ready duty once the parties blocked
 //!    on it, times the time it has been ready, exceed its cost plus the
@@ -132,10 +132,8 @@ struct Inner {
     ready: AtomicU64,
     /// When its last poll ended.
     last: AtomicU64,
-    /// Waiting tasks, counted here so the registry's total stays right
-    /// whatever is dropped first.
-    waiters: AtomicUsize,
-    /// Parties outside this process's tasks blocked on it.
+    /// Parties that may be blocked on it once it is due
+    /// ([`DutyWaitHint::blocked_hint`]).
     hint: AtomicU32,
     /// Moving average of a poll's cost, nanoseconds.
     cost: AtomicU64,
@@ -151,7 +149,7 @@ impl Inner {
 
     /// Parties blocked until it runs.
     fn blocked(&self) -> u64 {
-        self.waiters.load(Ordering::Relaxed) as u64 + u64::from(self.hint.load(Ordering::Relaxed)) + u64::from(self.pulled())
+        u64::from(self.hint.load(Ordering::Relaxed)) + u64::from(self.pulled())
     }
 
     /// When it became runnable: as planned, or since its last run while
@@ -191,16 +189,6 @@ impl Inner {
         self.ready.fetch_min(at, Ordering::Relaxed);
         replan(self);
     }
-
-    fn waiter_came(&self) {
-        self.waiters.fetch_add(1, Ordering::Relaxed);
-        self.home.waiters.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn waiter_left(&self) {
-        self.waiters.fetch_sub(1, Ordering::Relaxed);
-        self.home.waiters.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 /// A registered duty of a [`DutyRegistry`]; dropping it unregisters it.
@@ -216,14 +204,6 @@ impl<C> Clone for DutyRequester<C> {
 }
 
 impl<C: RegistryClock> DutyWaitHint for DutyHandle<C> {
-    fn waiter_came(&self) {
-        self.0.waiter_came();
-    }
-
-    fn waiter_left(&self) {
-        self.0.waiter_left();
-    }
-
     fn blocked_hint(&self, n: u32) {
         self.0.hint.store(n, Ordering::Relaxed);
         replan(&self.0);
@@ -231,14 +211,6 @@ impl<C: RegistryClock> DutyWaitHint for DutyHandle<C> {
 }
 
 impl<C: RegistryClock> DutyWaitHint for DutyRequester<C> {
-    fn waiter_came(&self) {
-        self.0.waiter_came();
-    }
-
-    fn waiter_left(&self) {
-        self.0.waiter_left();
-    }
-
     fn blocked_hint(&self, n: u32) {
         self.0.hint.store(n, Ordering::Relaxed);
         replan(&self.0);
@@ -291,7 +263,7 @@ impl<C> Drop for DutyHandle<C> {
 #[derive(Clone, Copy, Debug)]
 pub struct DutyOptions {
     /// How long an idle worker searches (running the duties) before it
-    /// parks while some task waits on a duty (see
+    /// parks while some duty reports parties blocked on it (see
     /// [`DutyRegistry::wait_spin_ns`]).
     pub wait_spin: Duration,
     /// Run the keeper at background QoS (macOS; see the keeper).
@@ -364,10 +336,8 @@ pub struct DutyRegistry {
     active: AtomicUsize,
     /// Number of registered duties that report [`Duty::blocked`].
     pulls: AtomicUsize,
-    /// Number of registered waiters, all duties together.
-    waiters: AtomicUsize,
     /// Earliest time some duty is half due, as of its last poll (touches
-    /// only make it later; a new waiter or deadline lowers it): idle
+    /// only make it later; a request lowers it): idle
     /// workers take the lock only after it.
     half_due: AtomicU64,
     /// When the keeper plans to wake up.
@@ -395,7 +365,6 @@ impl DutyRegistry {
             keeper: OnceLock::new(),
             active: AtomicUsize::new(0),
             pulls: AtomicUsize::new(0),
-            waiters: AtomicUsize::new(0),
             half_due: AtomicU64::new(0),
             planned: AtomicU64::new(NEVER),
             timed: AtomicBool::new(false),
@@ -443,7 +412,6 @@ impl DutyRegistry {
             place,
             ready: AtomicU64::new(ready),
             last: AtomicU64::new(0),
-            waiters: AtomicUsize::new(0),
             hint: AtomicU32::new(0),
             cost: AtomicU64::new(1000),
             keeper_polls: AtomicU64::new(0),
@@ -693,8 +661,8 @@ impl DutyRegistry {
     }
 
     /// How long an idle worker searches (running the duties) before it
-    /// parks while some task waits on a duty: what it waits for may need
-    /// this process's progress, or arrive soon.  0 without waiters, else
+    /// parks while some duty reports parties blocked on it: what they wait
+    /// for may need this process's progress, or arrive soon.  0 if none, else
     /// [`DutyOptions::wait_spin`] (100 us by default).  Measured with a
     /// transport whose one-sided operations need the target's progress (4
     /// processes, medians of 7, time / energy): a barrier-bound loop 0.191
@@ -704,7 +672,7 @@ impl DutyRegistry {
     /// 0.091 / 5.7.
     #[inline(never)]
     pub fn wait_spin_ns(&self) -> u64 {
-        if self.waiters.load(Ordering::Relaxed) == 0 && !self.any_pulled() {
+        if !self.any_pulled() {
             return 0;
         }
         ns(self.options().wait_spin)

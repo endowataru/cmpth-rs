@@ -30,21 +30,30 @@ without a deprecation cycle (see README "Status").
   DutyClock`; `DutyDomain::Clock: RegistryClock`, `StdClock` for the
   provided domains) and are hints, not deadlines.  A ready poll runs at
   once on a worker that loses nothing by it (an idle worker, or a task's
-  `yield_now`), most valuable first: parties blocked on it (its waiters
+  `yield_now`), most valuable first: parties blocked on it (`Duty::blocked`
   and `DutyWaitHint::blocked_hint`) per nanosecond of its measured cost.
   The keeper runs it once the blocked parties' lost time exceeds its cost
   plus `DutyOptions::keeper_cost` (default 20 us), or after
-  `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.  Periods
-  with backoff, waiters, deadlines and touches are `PeriodicDuty`, built on
-  the core, with the same calls as before (`DutyService::duty`,
-  `on_demand`, `DutyLike`); an obligation counts one blocked party, and a
+  `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.  A duty
+  that knows who waits for it is a `Duty` (`DutyService::register_duty`):
+  `blocked()` reports the parties blocked on it now, read when the
+  scheduler decides; while above 0 the duty is ready from its last run on,
+  and the keeper stays awake (yielding its CPU) instead of sleeping on a
+  timer coarser than the delays.  Periods with backoff, deadlines and
+  touches are `PeriodicDuty`, built on the core (`DutyService::duty`,
+  `on_demand`, `DutyLike`); an obligation counts one blocked party once
+  due (`blocked_hint`), and a
   touch no longer keeps the keeper asleep (the run due before it skips
   `poll`).  `DutyService::Duty` is replaced by `DutyOf<S>` =
   `PeriodicDuty<S::Duties>`; `DutyRegistry::duty`/`on_demand` by
-  `DutyRegistry::register`.
+  `DutyRegistry::register`.  Waiters are gone (`DutyLike::waiter`,
+  `set_wait_period`, `DutyWaitHint::waiter_came`/`waiter_left`,
+  `DutyWaiterOf`): a resource that tasks wait on reports them through
+  `Duty::blocked`.  `on_demand` no longer takes a wait period.  The
+  registry's handle type is renamed `DutyHandle` (`Duty` is the trait).
 - **A task's `yield_now` runs the ready duties**, and a worker whose
   yields find no ordinary work acts as idle: it yields its base thread
-  every 64 such yields, and deferring a task there no longer wakes a
+  once such yields have gone on for 10 µs, and deferring a task there no longer wakes a
   sleeping worker (`WorkerRunQueue::has_ordinary`).
 - **`block_on` on a ULT yields when its future woke during its own poll**
   (a future that yields by waking itself, or a completion racing the
