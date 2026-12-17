@@ -165,6 +165,14 @@ pub trait WorkerOps<S: WorkerSystem>: LocalQueue<S> + Send + Sync + 'static {
     fn current() -> Option<&'static Self>
     where
         Self: Sized;
+
+    /// Identifies the worker's pool among the live pools of its system
+    /// (the address of the pool's external queue); null if the worker
+    /// does not tell.
+    #[doc(hidden)]
+    fn pool_id(&self) -> *const () {
+        std::ptr::null()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -552,6 +560,10 @@ impl<S: WorkerSystem + PoolSystem> LocalQueue<S> for UltWorker<S> {
 impl<S: WorkerSystem<Worker = UltWorker<S>> + PoolSystem> WorkerOps<S> for UltWorker<S> {
     fn current() -> Option<&'static Self> {
         <S::Lookup as crate::resumable::common::lookup::CurrentLookup<S>>::current()
+    }
+
+    fn pool_id(&self) -> *const () {
+        UltWorker::external_queue(self) as *const S::ExternalQueue as *const ()
     }
 }
 

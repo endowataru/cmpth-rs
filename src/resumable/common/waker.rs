@@ -177,8 +177,8 @@ where
     S::SuspendedToken: From<SuspendedTaskToken<S::Desc>>,
 {
     match S::Worker::current() {
-        Some(wk) => wk.push(token.into()),
-        None => {
+        Some(wk) if !of_other_pool::<S>(wk, &token) => wk.push(token.into()),
+        _ => {
             // Copy the pointer out before `push` below consumes `token`
             // (and with it, the borrow `external_queue()` would otherwise
             // need).
@@ -195,6 +195,20 @@ where
             unsafe { &*queue }.push(token);
         }
     }
+}
+
+/// Whether `token`'s task belongs to another pool than `wk`'s (two pools
+/// of one system, on different threads): a wake from `wk` must then go to
+/// the task's own pool, through its external queue, never onto `wk` (the
+/// task would finish in the wrong pool), and nothing may switch into it
+/// directly.
+#[inline]
+pub(crate) fn of_other_pool<S: WorkerSystem + PoolSystem>(wk: &S::Worker, token: &SuspendedTaskToken<S::Desc>) -> bool
+where
+    <S::Desc as crate::resumable::common::desc::TaskDescCore>::Owned: HasExternalQueue<S::Desc>,
+{
+    let (q, mine) = (token.external_queue() as *const (), wk.pool_id());
+    !q.is_null() && !mine.is_null() && q != mine
 }
 
 /// Bridge from `RawWaker`'s type-erased `*const ()` data pointer to a safe
