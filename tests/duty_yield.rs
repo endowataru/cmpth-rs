@@ -3,11 +3,11 @@
 //! would wait seconds, the duty they wait for still runs, on the workers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    DutyDomain, DutyLike, DutyOptions, DutyPlace, DutyRegistry, DutyService, JoinHandleLike, SpawnableStackfulTaskSystem,
+    Duty, DutyDomain, DutyHandleLike, DutyOptions, DutyPlace, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
     StackfulBuilder, StackfulInitSystem, StdClock,
 };
 
@@ -25,6 +25,53 @@ impl DutyDomain for SlowKeeperDuties {
     }
 }
 
+/// Sets the flag the tasks wait for; the tasks waiting count themselves
+/// as blocked on it.
+struct SetFlag {
+    flag: Arc<AtomicBool>,
+    blocked: AtomicU32,
+}
+
+impl<T> Duty<T> for SetFlag {
+    fn poll(&self, _now: T) -> Option<T> {
+        self.flag.store(true, Ordering::Relaxed);
+        None
+    }
+
+    fn blocked(&self) -> u32 {
+        self.blocked.load(Ordering::Relaxed)
+    }
+}
+
+/// Counts a waiting task as blocked on `d` while it lives.
+struct Blocked<'a>(&'a SetFlag);
+
+impl<'a> Blocked<'a> {
+    fn new(d: &'a SetFlag) -> Self {
+        d.blocked.fetch_add(1, Ordering::Relaxed);
+        Blocked(d)
+    }
+}
+
+/// A shared [`SetFlag`] as a duty.
+struct SharedWork(Arc<SetFlag>);
+
+impl<T> Duty<T> for SharedWork {
+    fn poll(&self, now: T) -> Option<T> {
+        self.0.poll(now)
+    }
+
+    fn blocked(&self) -> u32 {
+        <SetFlag as Duty<T>>::blocked(&self.0)
+    }
+}
+
+impl Drop for Blocked<'_> {
+    fn drop(&mut self) {
+        self.0.blocked.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Sys;
 cmpth::worker_tls_anchor!(Sys);
 cmpth::impl_with_defaults! {
@@ -37,22 +84,20 @@ cmpth::impl_with_defaults! {
 fn yield_runs_ready_duties() {
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&flag);
-    // Sets the flag the tasks wait for, once ready (at once, with waiters).
-    let d = Arc::new(<SlowKeeperDuties as DutyService>::on_demand(Duration::from_micros(100), DutyPlace::Anywhere, move || {
-        f2.store(true, Ordering::Relaxed);
-        true
-    }));
+    // Ready at once while a task waits.
+    let work = Arc::new(SetFlag { flag: Arc::clone(&f2), blocked: AtomicU32::new(0) });
+    let d = <SlowKeeperDuties as DutyService>::register_duty(None, DutyPlace::Anywhere, SharedWork(Arc::clone(&work)));
     let t0 = Instant::now();
-    let d2 = Arc::clone(&d);
+    let d2 = Arc::clone(&work);
     Sys::builder().workers(2).run(move || {
         // Every task, the root included, first computes (so no worker is
         // idle when the waiters come), then waits in a yield loop: no join
         // waits, no idle loop, and the keeper waits seconds.
-        let wait = move |flag: &AtomicBool, d: &cmpth::PeriodicDuty<SlowKeeperDuties>| {
+        let wait = move |flag: &AtomicBool, d: &SetFlag| {
             while t0.elapsed() < Duration::from_millis(20) {
                 std::hint::spin_loop();
             }
-            let _w = d.waiter();
+            let _w = Blocked::new(d);
             while !flag.load(Ordering::Relaxed) {
                 Sys::yield_now();
                 assert!(t0.elapsed() < Duration::from_secs(5), "the duty never ran");
@@ -66,7 +111,7 @@ fn yield_runs_ready_duties() {
             .collect();
         wait(&flag, &d2);
         for h in hs {
-            h.join();
+            h.join().unwrap();
         }
     });
     assert!(t0.elapsed() >= Duration::from_millis(20));
@@ -98,18 +143,16 @@ fn self_waking_block_on_runs_ready_duties() {
     use cmpth::BlockOnSystem;
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&flag);
-    let d = Arc::new(<SlowKeeperDuties as DutyService>::on_demand(Duration::from_micros(100), DutyPlace::Anywhere, move || {
-        f2.store(true, Ordering::Relaxed);
-        true
-    }));
+    let work = Arc::new(SetFlag { flag: Arc::clone(&f2), blocked: AtomicU32::new(0) });
+    let d = <SlowKeeperDuties as DutyService>::register_duty(None, DutyPlace::Anywhere, SharedWork(Arc::clone(&work)));
     let t0 = Instant::now();
-    let d2 = Arc::clone(&d);
+    let d2 = Arc::clone(&work);
     Sys::builder().workers(2).run(move || {
-        let wait = move |flag: &AtomicBool, d: &cmpth::PeriodicDuty<SlowKeeperDuties>| {
+        let wait = move |flag: &AtomicBool, d: &SetFlag| {
             while t0.elapsed() < Duration::from_millis(20) {
                 std::hint::spin_loop();
             }
-            let _w = d.waiter();
+            let _w = Blocked::new(d);
             Sys::block_on(async {
                 while !flag.load(Ordering::Relaxed) {
                     wake_self().await;

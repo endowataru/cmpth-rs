@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::traits::component::duty::{DutyPlace, DutyService, PeriodicDuty, PeriodicToucher, PeriodicWaiter};
+use crate::traits::component::duty::{DutyPlace, DutyService, PeriodicDuty, PeriodicToucher};
 
 /// A system's duty service: where code running on the system registers
 /// its duties, and which duties the system's idle workers run.
@@ -15,8 +15,8 @@ pub trait DutySystem: 'static {
 
     /// [`DutyService::on_demand`] of [`Self::Duties`].
     #[inline]
-    fn on_demand(wait_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> DutyOf<Self> {
-        Self::Duties::on_demand(wait_period, place, poll)
+    fn on_demand(place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> DutyOf<Self> {
+        Self::Duties::on_demand(place, poll)
     }
 
     /// [`DutyService::sleep`] of [`Self::Duties`]; on a stackful task,
@@ -36,9 +36,6 @@ pub type DutyOf<S> = PeriodicDuty<<S as DutySystem>::Duties>;
 
 /// The toucher of a duty of system `S`.
 pub type DutyToucherOf<S> = PeriodicToucher<<S as DutySystem>::Duties>;
-
-/// A waiter of a duty of system `S`.
-pub type DutyWaiterOf<S> = PeriodicWaiter<<S as DutySystem>::Duties>;
 
 /// The time of system `S`'s duty clock.
 pub type DutyTimeOf<S> = crate::traits::component::duty::TimeOf<<S as DutySystem>::Duties>;
