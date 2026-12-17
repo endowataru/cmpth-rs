@@ -1,4 +1,4 @@
-//! A duty that reports who is blocked on it ([`cmpth::Duty::blocked`]):
+//! A duty that reports who is blocked on it ([`cmpth::DutyBase::num_blocked`]):
 //! while that is above 0 it runs without being requested, on the workers'
 //! yields or on the keeper; at 0 only when its poll says.
 
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    Duty, DutyClock, DutyDomain, DutyHandleLike, DutyOptions, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
+    Duty, DutyBase, DutyClock, DutyDomain, DutyHandleLike, DutyOptions, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
     StackfulBuilder, StackfulInitSystem, StdClock,
 };
 
@@ -19,17 +19,22 @@ struct FlagDuty {
     polls: Arc<AtomicU64>,
 }
 
-impl<T> Duty<T> for FlagDuty {
-    fn poll(&self, _now: T) -> Option<T> {
+impl DutyBase for FlagDuty {
+    type Time = Instant;
+    const HAS_NUM_BLOCKED: bool = true;
+
+    fn num_blocked(&self) -> u32 {
+        self.blocked.load(Ordering::Relaxed)
+    }
+}
+
+impl Duty for FlagDuty {
+    fn run(&self, _now: Instant) -> Option<Instant> {
         self.polls.fetch_add(1, Ordering::Relaxed);
         if self.blocked.load(Ordering::Relaxed) != 0 {
             self.flag.store(true, Ordering::Relaxed);
         }
         None
-    }
-
-    fn blocked(&self) -> u32 {
-        self.blocked.load(Ordering::Relaxed)
     }
 }
 
@@ -60,7 +65,7 @@ fn yields_run_a_duty_with_blocked_parties() {
     let blocked = Arc::new(AtomicU32::new(0));
     let flag = Arc::new(AtomicBool::new(false));
     let polls = Arc::new(AtomicU64::new(0));
-    let d = SlowKeeperDuties::register_duty(
+    let d = SlowKeeperDuties::register(
         None,
         FlagDuty { blocked: Arc::clone(&blocked), flag: Arc::clone(&flag), polls: Arc::clone(&polls) },
     );
@@ -110,7 +115,7 @@ fn keeper_runs_a_duty_with_blocked_parties() {
     let blocked = Arc::new(AtomicU32::new(0));
     let flag = Arc::new(AtomicBool::new(false));
     let polls = Arc::new(AtomicU64::new(0));
-    let d = D::register_duty(
+    let d = D::register(
         None,
         FlagDuty { blocked: Arc::clone(&blocked), flag: Arc::clone(&flag), polls: Arc::clone(&polls) },
     );

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use cmpth::{DutyClock, DutyHandleLike, DutyRequesterLike, DutyService, GlobalDuties};
+use cmpth::{duty_fn, DutyClock, DutyHandleLike, DutyRequesterLike, DutyService, GlobalDuties};
 
 type D = GlobalDuties;
 type C = <D as DutyService>::Clock;
@@ -25,10 +25,10 @@ fn core() {
     let n = Arc::new(AtomicU64::new(0));
     let n2 = Arc::clone(&n);
     let now = C::now();
-    let h = D::register(Some(now + Duration::from_millis(1)), move |t| {
+    let h = D::register(Some(now + Duration::from_millis(1)), duty_fn(move |t| {
         n2.fetch_add(1, Ordering::Relaxed);
         Some(t + Duration::from_millis(1))
-    });
+    }));
     std::thread::sleep(Duration::from_millis(50));
     let k = n.load(Ordering::Relaxed);
     assert!((3..=60).contains(&k), "{k} runs in 50 ms at 1 ms");
@@ -41,10 +41,10 @@ fn core() {
     // for a later time does not delay an earlier one.
     let m = Arc::new(AtomicU64::new(0));
     let m2 = Arc::clone(&m);
-    let h = D::register(None, move |_| {
+    let h = D::register(None, duty_fn(move |_| {
         m2.fetch_add(1, Ordering::Relaxed);
         None
-    });
+    }));
     std::thread::sleep(Duration::from_millis(10));
     assert_eq!(m.load(Ordering::Relaxed), 0, "ran without a request");
     let r = h.requester();
