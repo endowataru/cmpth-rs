@@ -38,10 +38,23 @@ without a deprecation cycle (see README "Status").
     `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.  While a
     duty reports blocked parties, the keeper stays awake (yielding its
     CPU) instead of sleeping on a timer coarser than the delays.
-  - A run of a `SyncWaitingDuty` registered through
-    `WaitingDutySystem::register_sync_waiting` runs on the keeper, outside
-    the registry's lock, as the root task of a one-worker pool of the
-    system: its waits suspend it while that worker runs the other duties.
+  - Waiting duties run as tasks of the pool, and the keeper sits in it.
+    A run of a `SyncWaitingDuty` registered through
+    `WaitingDutySystem::register_sync_waiting` starts as a task of the
+    pool whose worker found it ready
+    (`StackfulInitSystem::start_duty_task`).  It goes to the pool's duty
+    queue, which every worker takes from where it takes from the external
+    queue, and goes back there whenever woken, so any worker resumes it
+    and several runs wait at once.  A pool whose workers serve duties has
+    one more worker slot, the keeper's seat.  The keeper works there while
+    the pool lives, running the duties and, after `keeper_cost`, the
+    pool's duty tasks, but never an ordinary task.  It never steals, and
+    the tasks it wakes go to queues.  It sits in one pool at a time, the
+    earliest offered.  A pool shuts down only once its duty tasks ended.
+    A thread that works for no pool runs the run on a one-worker pool of
+    its own (`OsSystem`: the run blocks the keeper).
+    `DutyService::register_sync_waiting_in` takes the `DutyTaskHost` that
+    gives runs their stacks.
   - Periods with backoff, deadlines and touches are `PeriodicDuty`, built
     on these (`DutyService::duty` / `on_demand`,
     `WaitingDutySystem::waiting_duty` / `waiting_on_demand`, `DutyLike`).
