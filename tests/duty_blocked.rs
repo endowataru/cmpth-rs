@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    Duty, DutyClock, DutyDomain, DutyHandleLike, DutyOptions, DutyPlace, DutyRegistry, DutyService, JoinHandleLike, SpawnableStackfulTaskSystem,
+    Duty, DutyClock, DutyDomain, DutyHandleLike, DutyOptions, DutyPlace, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
     StackfulBuilder, StackfulInitSystem, StdClock,
 };
 
@@ -79,7 +79,7 @@ fn yields_run_a_duty_with_blocked_parties() {
             })
             .collect();
         for h in hs {
-            h.join();
+            h.join().unwrap();
         }
         assert_eq!(polls.load(Ordering::Relaxed), 0, "ran with no one blocked");
         // Blocked: the yields run it, with no request.
@@ -96,7 +96,7 @@ fn yields_run_a_duty_with_blocked_parties() {
             })
             .collect();
         for h in hs {
-            h.join();
+            h.join().unwrap();
         }
         blocked.store(0, Ordering::Relaxed);
     });

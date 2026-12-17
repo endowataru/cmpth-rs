@@ -305,7 +305,7 @@ impl<C: PostConsumer> PostDelegator<C> for QueuePostDelegator<C> {
             duty: OnceLock::new(),
         });
         let p = SendPtr(&*d as *const Self);
-        let duty = GlobalDuties::on_demand(opts.latency, opts.place, move || {
+        let duty = GlobalDuties::on_demand(opts.place, move || {
             let p = &p;
             let d = unsafe { &*p.0 };
             let did = d.serve_now();
