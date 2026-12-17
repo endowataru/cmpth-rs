@@ -185,7 +185,7 @@ fn keep_sched_stack<S: StackfulSchedulerSystem>(
 /// Standalone init: bring up `num_workers` workers, then return with the
 /// calling OS thread's own continuation already running as an ordinary,
 /// stealable task on worker 0's deque. See the module doc comment.
-pub fn init<S>(num_workers: usize, stack_size: usize) -> StackfulInit<S>
+pub fn init<S>(num_workers: usize, stack_size: usize, duty_tasks: bool) -> StackfulInit<S>
 where
     S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
     S::Desc: StackfulTaskDesc,
@@ -203,7 +203,7 @@ where
     // Duty tasks, and a last slot for the keeper's seat, if the workers
     // serve duties and the external queue is one they take from.
     let served = <S::Duties as crate::resumable::common::duty::DutyDomain>::served()
-        .filter(|_| !<S::ExternalQueue as ExternalQueue<S>>::NEEDS_SERVICE);
+        .filter(|_| duty_tasks && !<S::ExternalQueue as ExternalQueue<S>>::NEEDS_SERVICE);
     let workers: Box<[UltWorker<S>]> = (0..num_workers)
         .map(UltWorker::new)
         .chain(served.map(|_| UltWorker::new_duty_seat(num_workers)))
@@ -451,12 +451,13 @@ where
 pub struct StackfulBuilderImpl<S> {
     num_workers: Option<usize>,
     stack_size: Option<usize>,
+    duty_tasks: bool,
     _marker: PhantomData<fn() -> S>,
 }
 
 impl<S> StackfulBuilderImpl<S> {
     pub(crate) fn new() -> Self {
-        StackfulBuilderImpl { num_workers: None, stack_size: None, _marker: PhantomData }
+        StackfulBuilderImpl { num_workers: None, stack_size: None, duty_tasks: true, _marker: PhantomData }
     }
 }
 
@@ -475,10 +476,16 @@ where
         self
     }
 
+    fn duty_tasks(mut self, on: bool) -> Self {
+        self.duty_tasks = on;
+        self
+    }
+
     fn init(self) -> S::Init {
         init::<S>(
             self.num_workers.unwrap_or_else(crate::os::available_parallelism),
             self.stack_size.unwrap_or(S::STACK_SIZE),
+            self.duty_tasks,
         )
     }
 }
