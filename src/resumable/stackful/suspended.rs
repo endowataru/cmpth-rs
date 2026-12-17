@@ -75,7 +75,8 @@ where
 
     fn notify(&self) {
         let c = self.take_cont();
-        Self::wk().push(c.into());
+        // Onto this worker, or the task's own pool if another.
+        crate::resumable::common::waker::push_continuation::<T::StackfulWorkerSystem>(c);
     }
 }
 
@@ -119,6 +120,10 @@ where
     fn enter(&self) {
         let wk = Self::wk();
         let c = self.take_cont();
+        if crate::resumable::common::waker::of_other_pool::<T::StackfulWorkerSystem>(wk, &c) {
+            // Never run another pool's task here: wake it there.
+            return crate::resumable::common::waker::push_continuation::<T::StackfulWorkerSystem>(c);
+        }
         wk.suspend_to_cont(c, |wk, prev| wk.push(prev.into()));
     }
 
@@ -127,6 +132,10 @@ where
         debug_assert!(!self.is_set());
         let wk = Self::wk();
         let c = next.take_cont();
+        if crate::resumable::common::waker::of_other_pool::<T::StackfulWorkerSystem>(wk, &c) {
+            // `self` parks, and `next` wakes in its own pool.
+            return self.wait_with(move || crate::resumable::common::waker::push_continuation::<T::StackfulWorkerSystem>(c));
+        }
         let slot = self.cont() as *const AtomicSlot<SuspendedTaskToken<D<Self>>>;
         wk.suspend_to_cont(c, move |_wk, prev| {
             // SAFETY: `slot` outlives this callback (it's `self`'s own

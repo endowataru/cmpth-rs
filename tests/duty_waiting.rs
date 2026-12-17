@@ -49,3 +49,65 @@ fn waiting_duty_suspends() {
     drop(waiting);
     drop(plain);
 }
+
+/// The waiting duty's task waits for a lock that a task of the program's
+/// own pool (the same system) holds: the unlock from that pool wakes it in
+/// the keeper's pool, never in the program's.
+#[test]
+fn waiting_duty_stays_in_its_pool() {
+    use cmpth::{SpawnableStackfulTaskSystem, StackfulBuilder, StackfulInitSystem};
+    use std::sync::atomic::AtomicBool;
+    let lock: Arc<<Sys as StackfulSyncSystem>::Mutex<u64>> = Arc::new(StackfulMutex::new(0));
+    let held = Arc::new(AtomicBool::new(false));
+    let threads = Arc::new(std::sync::Mutex::new(None));
+    let (l2, h2, t2) = (Arc::clone(&lock), Arc::clone(&held), Arc::clone(&threads));
+    let waiting = Sys::register_waiting(None, move |_now| {
+        let before = std::thread::current().id();
+        while !h2.load(Ordering::Acquire) {
+            Sys::block_on(Sys::sleep(Duration::from_micros(100)));
+        }
+        let mut g = l2.lock();
+        *g += 1;
+        *t2.lock().unwrap() = Some((before, std::thread::current().id()));
+        None
+    });
+    let (l3, h3) = (Arc::clone(&lock), Arc::clone(&held));
+    let w = Arc::new(waiting);
+    let w2 = Arc::clone(&w);
+    Sys::builder().workers(2).run(move || {
+        let hs: Vec<_> = (0..4)
+            .map(|i| {
+                let (l, h, w) = (Arc::clone(&l3), Arc::clone(&h3), Arc::clone(&w2));
+                Sys::spawn(move || {
+                    if i == 0 {
+                        let g = l.lock();
+                        h.store(true, Ordering::Release);
+                        w.request(<D as DutyService>::Clock::now());
+                        let t = Instant::now();
+                        while t.elapsed() < Duration::from_millis(20) {
+                            Sys::yield_now();
+                        }
+                        drop(g);
+                    }
+                    // Keep the pool busy with lock traffic meanwhile.
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_millis(40) {
+                        *l.lock() += 0;
+                        Sys::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
+    let t0 = Instant::now();
+    while threads.lock().unwrap().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the waiting duty never got the lock");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (before, after) = threads.lock().unwrap().unwrap();
+    assert_eq!(before, after, "the waiting duty resumed on another pool's thread");
+    drop(w);
+}
