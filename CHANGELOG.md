@@ -51,6 +51,11 @@ without a deprecation cycle (see README "Status").
   `DutyWaiterOf`): a resource that tasks wait on reports them through
   `Duty::blocked`.  `on_demand` no longer takes a wait period.  The
   registry's handle type is renamed `DutyHandle` (`Duty` is the trait).
+  A duty whose poll waits (transport operations, locks, `sleep`) is
+  registered with `WaitingDutySystem::register_waiting`: the keeper runs
+  it outside the registry's lock, each run the root task of a one-worker
+  pool of the system, so its waits suspend it and that worker runs the
+  other duties meanwhile (`OsSystem`: the run blocks the keeper).
 - **A task's `yield_now` runs the ready duties**, and a worker whose
   yields find no ordinary work acts as idle: it yields its base thread
   once such yields have gone on for 10 µs, and deferring a task there no longer wakes a
