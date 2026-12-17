@@ -84,6 +84,7 @@ use crate::resumable::common::thread::{align_down, JoinHandle};
 use crate::resumable::common::worker::{LocalQueue, UltWorker, WorkerOps};
 use crate::resumable::stackful::desc::{HasCtx, StackfulTaskDesc};
 use crate::resumable::stackful::system::StackfulSchedulerSystem;
+use crate::resumable::stackful::duty_seat::Seat;
 use crate::resumable::stackful::worker::{ContextSwitcher, StackfulWorker};
 
 // ---------------------------------------------------------------------------
@@ -145,6 +146,9 @@ where
     /// `Arc<Scheduler<S>>` with no cycle: by the time the scheduler itself
     /// could be dropped, this handle is already gone.
     service_handle: Option<JoinHandle<S, ()>>,
+    /// The keeper's seat, if the pool offered one (see
+    /// [`duty_seat`](crate::resumable::stackful::duty_seat)).
+    seat: Option<(Arc<Seat<S>>, &'static crate::resumable::common::duty::DutyRegistry)>,
 }
 
 /// Scheduler-loop stacks of torn-down pools, at most one per stack
@@ -196,20 +200,35 @@ where
     // worker OS thread starts — see `TlsSlot::warm_up`.
     S::worker_tls().warm_up();
 
-    let workers: Box<[UltWorker<S>]> = (0..num_workers).map(UltWorker::new).collect();
-    let pool = PoolCore::new(workers.iter().map(|w| &w.core));
+    // Duty tasks, and a last slot for the keeper's seat, if the workers
+    // serve duties and the external queue is one they take from.
+    let served = <S::Duties as crate::resumable::common::duty::DutyDomain>::served()
+        .filter(|_| !<S::ExternalQueue as ExternalQueue<S>>::NEEDS_SERVICE);
+    let workers: Box<[UltWorker<S>]> = (0..num_workers)
+        .map(UltWorker::new)
+        .chain(served.map(|_| UltWorker::new_duty_seat(num_workers)))
+        .collect();
+    let workers_len = workers.len();
+    let pool = PoolCore::new(workers[..num_workers].iter().map(|w| &w.core));
     let shared = Arc::new(Scheduler {
         workers,
         pool,
         external_queue: S::ExternalQueue::default(),
         stack_size,
-        task_pool: S::Pool::new_pool(num_workers, stack_size),
+        task_pool: S::Pool::new_pool(workers_len, stack_size),
         async_task_pool: S::AsyncPool::new_pool(num_workers, S::ASYNC_POOL_SIZE),
         recursion_pool: S::RecursionPool::new(num_workers, recursion_pool_threshold::<S>()),
+        duty: Default::default(),
     });
     for w in shared.workers.iter() {
         w.bind_scheduler(Arc::as_ptr(&shared));
     }
+    let seat = served.and_then(|reg| {
+        shared.duty.open.store(true, std::sync::atomic::Ordering::Release);
+        let seat = Arc::new(Seat::new(Arc::clone(&shared)));
+        reg.offer_seat(Arc::clone(&seat) as Arc<dyn crate::resumable::common::duty::KeeperSeat>);
+        Some((seat, reg))
+    });
 
     // Build the calling native stack's own pseudo-descriptor — see
     // `InitState::caller_desc`'s doc comment for why this can't just be
@@ -350,7 +369,7 @@ where
         None
     };
 
-    StackfulInit { shared, state, service_handle }
+    StackfulInit { shared, state, service_handle, seat }
 }
 
 impl<S> Drop for StackfulInit<S>
@@ -386,6 +405,13 @@ where
         // closure (and its `Arc`) is already gone, so there is no cycle to
         // worry about. A panic inside `run_service` propagates from here
         // the same way any other spawned task's panic would.
+        // Duty tasks first (they may need the service), then the keeper
+        // leaves its seat.
+        crate::resumable::stackful::duty_seat::close_duty_tasks(&self.shared);
+        if let Some((seat, reg)) = self.seat.take() {
+            seat.close(reg);
+        }
+
         self.shared.external_queue.stop_service();
         if let Some(h) = self.service_handle.take() {
             JoinHandleLike::join(h);

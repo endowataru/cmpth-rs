@@ -21,6 +21,21 @@ without a deprecation cycle (see README "Status").
 
 ### Changed
 
+- **Waiting duties run as tasks of the pool; the keeper sits in it.**  A
+  run of a `SyncWaitingDuty` registered through
+  `WaitingDutySystem::register_sync_waiting` starts as a task of the pool
+  whose worker found it ready (`StackfulInitSystem::start_duty_task`): it
+  goes to the pool's duty queue, which every worker takes from where it
+  takes from the external queue, and goes back there whenever woken, so
+  any worker resumes it and several runs wait at once.  A pool whose
+  workers serve duties has one more worker slot, the keeper's seat: the
+  keeper works there while the pool lives, running the duties and, after
+  `keeper_cost`, the pool's duty tasks, never an ordinary task; it never
+  steals, and the tasks it wakes go to queues.  It sits in one pool at a
+  time, the earliest offered.  A pool shuts down only once its duty tasks
+  ended.  A thread that works for no pool still runs the run on a
+  one-worker pool of its own.  `DutyService::register_sync_waiting_in`
+  takes the `DutyTaskHost` that gives runs their stacks.
 - **Three kinds of duty.**  Every duty implements `DutyBase` (`type Time`,
   `num_blocked()`, `HAS_NUM_BLOCKED`) and one of `Duty` (a `run` that
   never waits), `SyncWaitingDuty` (a `run` that may wait like a task; on a

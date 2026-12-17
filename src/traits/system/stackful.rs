@@ -60,6 +60,15 @@ pub trait StackfulInitSystem: TaskSystem {
 
     /// Start building a configuration for this system.
     fn builder() -> Self::Builder;
+
+    /// Start `job` as a task of the pool the calling thread works for,
+    /// set apart for duties: woken, it goes to the pool's duty queue,
+    /// which idle workers and the duty keeper's seat take from, and the
+    /// pool shuts down only once it ended.  `Err(job)` if this thread
+    /// works for no pool of the system that takes duty tasks.
+    fn start_duty_task(job: crate::traits::component::duty::DutyJob) -> Result<(), crate::traits::component::duty::DutyJob> {
+        Err(job)
+    }
 }
 
 /// Accumulates configuration for a [`StackfulInitSystem`] before bringing up
