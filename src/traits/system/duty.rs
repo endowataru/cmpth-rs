@@ -65,7 +65,8 @@ impl<S: crate::traits::StackfulInitSystem + crate::traits::SpawnableStackfulTask
         if S::on_worker() {
             return Err(job);
         }
-        S::builder().workers(1).run(job);
+        // A pool for this run alone: no duty tasks, no keeper seat.
+        S::builder().workers(1).duty_tasks(false).run(job);
         Ok(())
     }
 

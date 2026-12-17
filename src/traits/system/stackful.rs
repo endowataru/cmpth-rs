@@ -89,6 +89,14 @@ pub trait StackfulBuilder<S: StackfulInitSystem>: Sized {
     /// `STACK_SIZE` associated const if never called.
     fn stack_size(self, bytes: usize) -> Self;
 
+    /// Whether the pool takes duty tasks and offers the duty keeper a seat
+    /// (see [`StackfulInitSystem::start_duty_task`]); default true.  Off
+    /// for a pool that exists for one task only, such as the one a thread
+    /// that works for no pool runs a waiting duty's run on.
+    fn duty_tasks(self, _on: bool) -> Self {
+        self
+    }
+
     /// Standalone init: start the worker pool, then return. Everything the
     /// caller does *after* this call — including the call's own return —
     /// keeps running as an ordinary, stealable task on the pool: `spawn`,
