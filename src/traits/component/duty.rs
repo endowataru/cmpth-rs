@@ -188,6 +188,42 @@ impl<T: Copy + Send + 'static, F: FnMut(T) -> Option<T> + Send + 'static> SyncWa
     }
 }
 
+/// A run of a [`SyncWaitingDuty`], with the service's bookkeeping, ready
+/// to go on a stack of its own.
+pub type DutyJob = Box<dyn FnOnce() + Send>;
+
+/// Where the runs of a [`SyncWaitingDuty`] get a stack of their own: a
+/// system's pool, given by the system
+/// ([`WaitingDutySystem::register_sync_waiting`](crate::traits::WaitingDutySystem::register_sync_waiting)).
+pub trait DutyTaskHost: Send + Sync + 'static {
+    /// Start `job` as a task of the pool the calling thread works for (it
+    /// runs later, on any of that pool's workers), or give it back if this
+    /// thread works for no such pool.
+    fn start(&self, job: DutyJob) -> Result<(), DutyJob>;
+
+    /// Run `job` to its end on a stack of its own, blocking this thread:
+    /// for a thread that works for no pool.
+    fn run_blocking(&self, job: DutyJob) {
+        job()
+    }
+
+    /// Let others run while this thread waits for a run to end (a run on
+    /// the calling worker's own pool needs that worker).
+    fn yield_now(&self) {
+        std::thread::yield_now()
+    }
+}
+
+/// The host of a [`SyncWaitingDuty`] registered without one: every run
+/// blocks the service's thread.
+pub struct BlockingHost;
+
+impl DutyTaskHost for BlockingHost {
+    fn start(&self, job: DutyJob) -> Result<(), DutyJob> {
+        Err(job)
+    }
+}
+
 /// Registers duties and runs them.
 pub trait DutyService: Send + Sync + 'static {
     type Clock: DutyClock;
@@ -204,7 +240,17 @@ pub trait DutyService: Send + Sync + 'static {
     /// registers it through
     /// [`WaitingDutySystem::register_sync_waiting`](crate::traits::WaitingDutySystem::register_sync_waiting)
     /// instead, which gives the run a stack of its own.
-    fn register_sync_waiting(first: Option<TimeOf<Self>>, duty: impl SyncWaitingDuty<Time = TimeOf<Self>>) -> Self::Handle;
+    fn register_sync_waiting(first: Option<TimeOf<Self>>, duty: impl SyncWaitingDuty<Time = TimeOf<Self>>) -> Self::Handle {
+        Self::register_sync_waiting_in(first, duty, BlockingHost)
+    }
+
+    /// [`register_sync_waiting`](Self::register_sync_waiting), its runs
+    /// getting a stack of their own from `host`.
+    fn register_sync_waiting_in(
+        first: Option<TimeOf<Self>>,
+        duty: impl SyncWaitingDuty<Time = TimeOf<Self>>,
+        host: impl DutyTaskHost,
+    ) -> Self::Handle;
 
     /// Register a duty whose run is a future: any runner runs its next
     /// segment once its waker fires.

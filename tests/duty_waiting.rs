@@ -48,33 +48,34 @@ fn waiting_duty_suspends() {
     assert_eq!(*lock.lock(), 1);
     // The run is counted after it returns, a little after `during`.
     let t0 = Instant::now();
-    while waiting.stats().keeper_polls == 0 && t0.elapsed() < Duration::from_secs(5) {
+    while waiting.stats().keeper_polls + waiting.stats().worker_polls == 0 && t0.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(waiting.stats().keeper_polls, 1);
+    let st = waiting.stats();
+    assert_eq!(st.keeper_polls + st.worker_polls, 1, "{st:?}");
     drop(waiting);
     drop(plain);
 }
 
 /// The waiting duty's task waits for a lock that a task of the program's
-/// own pool (the same system) holds: the unlock from that pool wakes it in
-/// the keeper's pool, never in the program's.
+/// pool holds: its run is a task of that pool (or, if the keeper is
+/// seated elsewhere, of a pool of its own), and the unlock resumes it
+/// there.  It must finish, with the lock taken.
 #[test]
-fn waiting_duty_stays_in_its_pool() {
+fn waiting_duty_takes_a_pool_lock() {
     use cmpth::{SpawnableStackfulTaskSystem, StackfulBuilder, StackfulInitSystem};
     use std::sync::atomic::AtomicBool;
     let lock: Arc<<Sys as StackfulSyncSystem>::Mutex<u64>> = Arc::new(StackfulMutex::new(0));
     let held = Arc::new(AtomicBool::new(false));
-    let threads = Arc::new(std::sync::Mutex::new(None));
-    let (l2, h2, t2) = (Arc::clone(&lock), Arc::clone(&held), Arc::clone(&threads));
+    let done = Arc::new(AtomicBool::new(false));
+    let (l2, h2, d2) = (Arc::clone(&lock), Arc::clone(&held), Arc::clone(&done));
     let waiting = Sys::register_sync_waiting(None, duty_fn(move |_now| {
-        let before = std::thread::current().id();
         while !h2.load(Ordering::Acquire) {
             Sys::block_on(Sys::sleep(Duration::from_micros(100)));
         }
         let mut g = l2.lock();
         *g += 1;
-        *t2.lock().unwrap() = Some((before, std::thread::current().id()));
+        d2.store(true, Ordering::Release);
         None
     }));
     let (l3, h3) = (Arc::clone(&lock), Arc::clone(&held));
@@ -109,13 +110,81 @@ fn waiting_duty_stays_in_its_pool() {
         }
     });
     let t0 = Instant::now();
-    while threads.lock().unwrap().is_none() {
+    while !done.load(Ordering::Acquire) {
         assert!(t0.elapsed() < Duration::from_secs(5), "the waiting duty never got the lock");
         std::thread::sleep(Duration::from_millis(1));
     }
-    let (before, after) = threads.lock().unwrap().unwrap();
-    assert_eq!(before, after, "the waiting duty resumed on another pool's thread");
+    assert_eq!(*lock.lock(), 1);
     drop(w);
+}
+
+static OWN: cmpth::DutyRegistry = cmpth::DutyRegistry::new(cmpth::DutyOptions::DEFAULT);
+
+/// A registry of this test's own: its keeper sits in this test's pool.
+pub struct OwnDuties;
+impl cmpth::DutyDomain for OwnDuties {
+    type Clock = cmpth::StdClock;
+    fn registry() -> &'static cmpth::DutyRegistry {
+        &OWN
+    }
+}
+
+pub struct Own;
+cmpth::worker_tls_anchor!(Own);
+cmpth::impl_with_defaults! {
+    impl cmpth::UltConfig for Own {
+        type Duties = OwnDuties;
+    }
+}
+
+/// Two waiting duties wait at once: registered in a pool whose workers
+/// are busy yielding, each run sleeps 50 ms, and both end well before 100
+/// ms: they are tasks of the pool.  The pool shuts down only once they
+/// ended.
+#[test]
+fn waiting_duties_wait_at_once() {
+    use cmpth::{SpawnableStackfulTaskSystem, StackfulBuilder, StackfulInitSystem};
+    type OD = <Own as DutySystem>::Duties;
+    let ends = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mk = |ends: Arc<std::sync::Mutex<Vec<Instant>>>| {
+        let mut once = true;
+        duty_fn(move |_now| {
+            if std::mem::take(&mut once) {
+                Own::block_on(Own::sleep(Duration::from_millis(50)));
+                ends.lock().unwrap().push(Instant::now());
+            }
+            None
+        })
+    };
+    let e2 = Arc::clone(&ends);
+    let (t0, a, b) = Own::builder().workers(2).run(move || {
+        let t0 = Instant::now();
+        let a = Own::register_sync_waiting(Some(<OD as DutyService>::Clock::now()), mk(Arc::clone(&e2)));
+        let b = Own::register_sync_waiting(Some(<OD as DutyService>::Clock::now()), mk(Arc::clone(&e2)));
+        let hs: Vec<_> = (0..2)
+            .map(|_| {
+                Own::spawn(move || {
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_millis(10) {
+                        Own::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        (t0, a, b)
+    });
+    // The pool waited for both runs.
+    let ends = ends.lock().unwrap().clone();
+    assert_eq!(ends.len(), 2, "the pool shut down before its duty tasks ended");
+    let e = *ends.iter().max().unwrap() - t0;
+    assert!(e < Duration::from_millis(95), "two 50 ms waits took {e:?}: one after the other");
+    let (sa, sb) = (a.stats(), b.stats());
+    drop(a);
+    drop(b);
+    eprintln!("{sa:?} {sb:?}");
 }
 
 /// An async waiting duty: one run sleeps twice; the plain duty keeps
@@ -179,4 +248,61 @@ fn async_waiting_duty_segments() {
     assert_eq!(h.stats().keeper_polls + h.stats().worker_polls, 3);
     drop(h);
     drop(plain);
+}
+
+static OWN2: cmpth::DutyRegistry = cmpth::DutyRegistry::new(cmpth::DutyOptions::DEFAULT);
+
+pub struct Own2Duties;
+impl cmpth::DutyDomain for Own2Duties {
+    type Clock = cmpth::StdClock;
+    fn registry() -> &'static cmpth::DutyRegistry {
+        &OWN2
+    }
+}
+
+pub struct Own2;
+cmpth::worker_tls_anchor!(Own2);
+cmpth::impl_with_defaults! {
+    impl cmpth::UltConfig for Own2 {
+        type Duties = Own2Duties;
+    }
+}
+
+/// The pool's only worker computes and never yields: the keeper, in its
+/// seat in the pool, starts the waiting duties' runs and resumes them, and
+/// both wait at once.
+#[test]
+fn seated_keeper_runs_duty_tasks() {
+    use cmpth::{StackfulBuilder, StackfulInitSystem};
+    type OD = <Own2 as DutySystem>::Duties;
+    let ends = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mk = |ends: Arc<std::sync::Mutex<Vec<(Instant, std::thread::ThreadId)>>>| {
+        let mut once = true;
+        duty_fn(move |_now| {
+            if std::mem::take(&mut once) {
+                Own2::block_on(Own2::sleep(Duration::from_millis(30)));
+                ends.lock().unwrap().push((Instant::now(), std::thread::current().id()));
+            }
+            None
+        })
+    };
+    let e2 = Arc::clone(&ends);
+    let (t0, me, a, b) = Own2::builder().workers(1).run(move || {
+        let me = std::thread::current().id();
+        let t0 = Instant::now();
+        let a = Own2::register_sync_waiting(Some(<OD as DutyService>::Clock::now()), mk(Arc::clone(&e2)));
+        let b = Own2::register_sync_waiting(Some(<OD as DutyService>::Clock::now()), mk(Arc::clone(&e2)));
+        while e2.lock().unwrap().len() < 2 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the duty tasks never ran");
+            std::hint::spin_loop();
+        }
+        (t0, me, a, b)
+    });
+    let ends = ends.lock().unwrap().clone();
+    let e = ends.iter().map(|x| x.0).max().unwrap() - t0;
+    assert!(e < Duration::from_millis(55), "two 30 ms waits took {e:?}");
+    assert!(ends.iter().all(|x| x.1 != me), "a run resumed on the busy worker");
+    assert_eq!(a.stats().keeper_polls + b.stats().keeper_polls, 2);
+    drop(a);
+    drop(b);
 }
