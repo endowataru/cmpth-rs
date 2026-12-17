@@ -11,12 +11,13 @@
 //! Times are hints, not deadlines: nothing breaks if a poll runs late, the
 //! program only takes longer.  Who runs a poll, and when, is the service's
 //! business, decided by cost: running it is worth more the more parties
-//! are blocked until it runs ([`DutyWaitHint`]) and the cheaper it is, and
-//! costs whatever the runner gives up (nothing for an idle worker).
+//! are blocked until it runs ([`Duty::blocked`], [`DutyWaitHint`]) and the
+//! cheaper it is, and costs whatever the runner gives up (nothing for an
+//! idle worker).
 //!
 //! [`PeriodicDuty`] builds the common shapes on that core: an obligation
-//! to run every period with backoff ([`DutyService::duty`]), waiters
-//! ([`DutyLike::waiter`]), deadlines and touches.
+//! to run every period with backoff ([`DutyService::duty`]), deadlines and
+//! touches.
 //!
 //! # The poll's contract
 //!
@@ -30,7 +31,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::ops::{Add, Sub};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// A duty service's monotonic clock.  Implementations may differ (std
@@ -79,17 +80,13 @@ pub struct DutyStats {
     pub worker_polls: u64,
 }
 
-/// Who is blocked until the duty runs: how much running it is worth.
+/// Who may be blocked once the duty is due: how much running it then is
+/// worth.
 pub trait DutyWaitHint {
-    /// A task of this process now waits for what the duty detects (pairs
-    /// with [`waiter_left`](Self::waiter_left)).  While there are some, the
-    /// service may also keep idle workers searching instead of sleeping.
-    fn waiter_came(&self);
-    fn waiter_left(&self);
-
-    /// How many parties outside this process's tasks are (or may be)
-    /// blocked until it runs, e.g. other processes waiting on this one's
-    /// progress; 0 if none or unknown.
+    /// How many parties may be blocked until it runs once the time its
+    /// poll named has come, e.g. other processes waiting on this one's
+    /// progress; 0 if none or unknown.  Unlike [`Duty::blocked`], it does
+    /// not make the duty ready.
     fn blocked_hint(&self, n: u32);
 }
 
@@ -145,22 +142,20 @@ pub trait DutyService: Send + Sync + 'static {
     fn sleep(d: Duration) -> Self::Sleep;
 
     /// A [`PeriodicDuty`]: `poll` runs at least every `period` (backing
-    /// off up to `max_period` while it returns false, i.e. did nothing),
-    /// and every wait period while it has waiters.
+    /// off up to `max_period` while it returns false, i.e. did nothing).
     fn duty(period: Duration, max_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> PeriodicDuty<Self>
     where
         Self: Sized,
     {
-        PeriodicDuty::new(Some((period, max_period)), period, place, poll)
+        PeriodicDuty::new(Some((period, max_period)), place, poll)
     }
 
-    /// A [`PeriodicDuty`] that runs only while it has waiters, every
-    /// `wait_period`, or at its deadline.
-    fn on_demand(wait_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> PeriodicDuty<Self>
+    /// A [`PeriodicDuty`] that runs only at its deadline.
+    fn on_demand(place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> PeriodicDuty<Self>
     where
         Self: Sized,
     {
-        PeriodicDuty::new(None, wait_period, place, poll)
+        PeriodicDuty::new(None, place, poll)
     }
 }
 
@@ -168,7 +163,7 @@ pub trait DutyService: Send + Sync + 'static {
 pub type TimeOf<D> = <<D as DutyService>::Clock as DutyClock>::Time;
 
 // ---------------------------------------------------------------------------
-// PeriodicDuty: periods, backoff, waiters, deadlines and touches
+// PeriodicDuty: periods, backoff, deadlines and touches
 // ---------------------------------------------------------------------------
 
 /// The shapes most duties take, built on [`DutyService::register`]:
@@ -176,8 +171,6 @@ pub type TimeOf<D> = <<D as DutyService>::Clock as DutyClock>::Time;
 /// - an obligation: run at least every period, the period doubling up to a
 ///   maximum after [`IDLE_POLLS`] polls in a row that did nothing, and back
 ///   to the minimum after one that did something or a touch;
-/// - waits: while there are waiters ([`DutyLike::waiter`]) run every wait
-///   period, and an idle worker may at once;
 /// - a deadline ([`DutyLike::set_deadline`]): one run at a given time;
 /// - touches ([`DutyLike::touch`]): the progress happened anyway, so the
 ///   next run is a period after it.  A touch costs no call into the
@@ -191,9 +184,6 @@ pub struct PeriodicDuty<D: DutyService> {
 /// doubles.
 pub const IDLE_POLLS: u32 = 50;
 
-/// How soon an idle worker runs a duty that has waiters.
-const EAGER: Duration = Duration::from_micros(1);
-
 const NEVER: u64 = u64::MAX;
 
 /// Times are nanoseconds after `base`, so that they fit atomics.
@@ -205,8 +195,6 @@ struct PState<D: DutyService> {
     period: AtomicU64,
     min: AtomicU64,
     max: AtomicU64,
-    wait_period: AtomicU64,
-    waiters: AtomicUsize,
     deadline: AtomicU64,
     idle_polls: AtomicU32,
 }
@@ -224,17 +212,11 @@ impl<D: DutyService> PState<D> {
         self.base + Duration::from_nanos(n)
     }
 
-    fn effective_period(&self) -> u64 {
-        let p = self.period.load(Ordering::Relaxed);
-        if self.waiters.load(Ordering::Relaxed) != 0 { p.min(self.wait_period.load(Ordering::Relaxed)) } else { p }
-    }
-
     /// When the next run becomes worth it, in nanoseconds after `base`:
-    /// a period after the last poll or touch, almost at once while tasks
-    /// wait, or at the deadline.
+    /// a period after the last poll or touch, or at the deadline.
     fn due_ns(&self) -> Option<u64> {
         let last = self.last.load(Ordering::Relaxed);
-        let gap = if self.waiters.load(Ordering::Relaxed) != 0 { ns(EAGER) } else { self.effective_period() };
+        let gap = self.period.load(Ordering::Relaxed);
         let t = last.saturating_add(gap).min(self.deadline.load(Ordering::Relaxed));
         (t != NEVER).then_some(t)
     }
@@ -247,7 +229,7 @@ impl<D: DutyService> PState<D> {
         let now = self.rel(D::Clock::now());
         // Store only when it moves the next run noticeably: touches come
         // from every thread that calls into the resource.
-        let grain = self.min.load(Ordering::Relaxed).min(self.wait_period.load(Ordering::Relaxed)) / 4;
+        let grain = self.min.load(Ordering::Relaxed) / 4;
         if now.wrapping_sub(self.last.load(Ordering::Relaxed)) > grain {
             self.last.store(now, Ordering::Relaxed);
             let min = self.min.load(Ordering::Relaxed);
@@ -295,7 +277,7 @@ impl<D: DutyService> PState<D> {
 
 impl<D: DutyService> PeriodicDuty<D> {
     /// `period`: `Some((period, max_period))` for an obligation.
-    pub fn new(period: Option<(Duration, Duration)>, wait_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+    pub fn new(period: Option<(Duration, Duration)>, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         let base = D::Clock::now();
         let (min, max) = match period {
             Some((p, m)) => {
@@ -310,8 +292,6 @@ impl<D: DutyService> PeriodicDuty<D> {
             period: AtomicU64::new(min),
             min: AtomicU64::new(min),
             max: AtomicU64::new(max),
-            wait_period: AtomicU64::new(ns(wait_period).max(1000)),
-            waiters: AtomicUsize::new(0),
             deadline: AtomicU64::new(NEVER),
             idle_polls: AtomicU32::new(0),
         });
@@ -334,17 +314,12 @@ impl<D: DutyService> PeriodicDuty<D> {
 /// A registered [`PeriodicDuty`]: the interface code that keeps a resource
 /// progressing uses.
 pub trait DutyLike: Send + Sync + 'static {
-    type Toucher: DutyToucherLike<Waiter = Self::Waiter>;
-    /// A registered waiter; dropping it unregisters it.
-    type Waiter: Send + 'static;
+    type Toucher: DutyToucherLike;
 
     /// Change the obligation: at least every `period`, backing off up to
-    /// `max_period` while `poll` finds nothing to do; `None`: only while
-    /// there are waiters.
+    /// `max_period` while `poll` finds nothing to do; `None`: only at the
+    /// deadline.
     fn set_period(&self, period: Option<(Duration, Duration)>);
-
-    /// Change the period while there are waiters.
-    fn set_wait_period(&self, period: Duration);
 
     /// Ask for a poll at `at` (or none); the poll clears it, so a duty that
     /// wants the next one sets it again from its `poll`.
@@ -353,78 +328,37 @@ pub trait DutyLike: Send + Sync + 'static {
     /// Report that the progress this duty stands for just happened anyway.
     fn touch(&self);
 
-    /// Register a waiter: until it is dropped, the duty runs every wait
-    /// period.  Whoever detects the completion wakes the waiting task; the
-    /// duty only makes sure someone looks.
-    fn waiter(&self) -> Self::Waiter;
-
-    /// A handle that only touches and registers waiters, for code that
-    /// makes the progress but does not own the duty.  Touching an
-    /// unregistered duty does nothing.
+    /// A handle that only touches, for code that makes the progress but
+    /// does not own the duty.  Touching an unregistered duty does nothing.
     fn toucher(&self) -> Self::Toucher;
 }
 
 /// See [`DutyLike::toucher`].
 pub trait DutyToucherLike: Clone + Send + Sync + 'static {
-    type Waiter: Send + 'static;
-
     /// See [`DutyLike::touch`].
     fn touch(&self);
-
-    /// See [`DutyLike::waiter`].
-    fn waiter(&self) -> Self::Waiter;
 }
 
 /// See [`DutyLike::toucher`].
 pub struct PeriodicToucher<D: DutyService> {
     state: Arc<PState<D>>,
-    requester: RequesterOf<D>,
 }
 
 impl<D: DutyService> Clone for PeriodicToucher<D> {
     fn clone(&self) -> Self {
-        PeriodicToucher { state: Arc::clone(&self.state), requester: self.requester.clone() }
+        PeriodicToucher { state: Arc::clone(&self.state) }
     }
-}
-
-/// See [`DutyLike::waiter`].
-pub struct PeriodicWaiter<D: DutyService>(Arc<PState<D>>, RequesterOf<D>);
-
-type RequesterOf<D> = <<D as DutyService>::Handle as DutyHandleLike>::Requester;
-
-impl<D: DutyService> Drop for PeriodicWaiter<D> {
-    fn drop(&mut self) {
-        self.0.waiters.fetch_sub(1, Ordering::Relaxed);
-        self.1.waiter_left();
-    }
-}
-
-fn new_waiter<D: DutyService>(s: &Arc<PState<D>>, r: RequesterOf<D>) -> PeriodicWaiter<D> {
-    r.waiter_came();
-    if s.waiters.fetch_add(1, Ordering::Relaxed) == 0 {
-        if let Some(d) = s.due() {
-            r.request(d);
-        }
-    }
-    PeriodicWaiter(Arc::clone(s), r)
 }
 
 impl<D: DutyService> DutyToucherLike for PeriodicToucher<D> {
-    type Waiter = PeriodicWaiter<D>;
-
     #[inline]
     fn touch(&self) {
         self.state.touch();
-    }
-
-    fn waiter(&self) -> PeriodicWaiter<D> {
-        new_waiter(&self.state, self.requester.clone())
     }
 }
 
 impl<D: DutyService> DutyLike for PeriodicDuty<D> {
     type Toucher = PeriodicToucher<D>;
-    type Waiter = PeriodicWaiter<D>;
 
     fn set_period(&self, period: Option<(Duration, Duration)>) {
         let (min, max) = match period {
@@ -440,11 +374,6 @@ impl<D: DutyService> DutyLike for PeriodicDuty<D> {
         s.period.store(min, Ordering::Relaxed);
         s.idle_polls.store(0, Ordering::Relaxed);
         self.handle.blocked_hint(u32::from(period.is_some()));
-        self.replan();
-    }
-
-    fn set_wait_period(&self, period: Duration) {
-        self.state.wait_period.store(ns(period).max(1000), Ordering::Relaxed);
         self.replan();
     }
 
@@ -467,12 +396,8 @@ impl<D: DutyService> DutyLike for PeriodicDuty<D> {
         self.state.touch();
     }
 
-    fn waiter(&self) -> PeriodicWaiter<D> {
-        new_waiter(&self.state, self.handle.requester())
-    }
-
     fn toucher(&self) -> PeriodicToucher<D> {
-        PeriodicToucher { state: Arc::clone(&self.state), requester: self.handle.requester() }
+        PeriodicToucher { state: Arc::clone(&self.state) }
     }
 }
 
