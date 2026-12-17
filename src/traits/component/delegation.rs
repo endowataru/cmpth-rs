@@ -240,7 +240,7 @@ pub struct PostOptions {
     /// nobody calls `serve_now`.
     pub latency: std::time::Duration,
     /// The consumer's `serve` may wait (see
-    /// [`DutyService::register_waiting`](crate::traits::DutyService::register_waiting)):
+    /// [`DutyService::register_sync_waiting`](crate::traits::DutyService::register_sync_waiting)):
     /// it then runs only on the duty service's own thread.
     pub waits: bool,
 }

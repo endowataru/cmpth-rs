@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    BlockOnSystem, Duty, DutyClock, DutyLike, DutyService, DutySystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem, StackfulBuilder,
+    BlockOnSystem, Duty, DutyBase, DutyClock, DutyLike, DutyService, DutySystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem, StackfulBuilder,
     StackfulInitSystem,
 };
 
@@ -20,14 +20,19 @@ struct Counted {
     blocked: Arc<AtomicU32>,
 }
 
-impl<T> Duty<T> for Counted {
-    fn poll(&self, _now: T) -> Option<T> {
+impl DutyBase for Counted {
+    type Time = Instant;
+    const HAS_NUM_BLOCKED: bool = true;
+
+    fn num_blocked(&self) -> u32 {
+        self.blocked.load(Ordering::Relaxed)
+    }
+}
+
+impl Duty for Counted {
+    fn run(&self, _now: Instant) -> Option<Instant> {
         self.polls.fetch_add(1, Ordering::Relaxed);
         None
-    }
-
-    fn blocked(&self) -> u32 {
-        self.blocked.load(Ordering::Relaxed)
     }
 }
 
@@ -85,7 +90,7 @@ fn duties() {
     // here, no worker being idle).
     let m = Arc::new(AtomicU64::new(0));
     let blocked = Arc::new(AtomicU32::new(0));
-    let d = D::register_duty(None, Counted { polls: Arc::clone(&m), blocked: Arc::clone(&blocked) });
+    let d = D::register(None, Counted { polls: Arc::clone(&m), blocked: Arc::clone(&blocked) });
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(m.load(Ordering::Relaxed), 0, "polled with no one blocked");
     blocked.store(1, Ordering::Relaxed);
@@ -147,7 +152,7 @@ fn duties() {
     // one is over 1 ms late, as on a loaded machine, the keeper takes
     // over.)
     let blocked = Arc::new(AtomicU32::new(0));
-    let d = D::register_duty(None, Counted { polls: Arc::new(AtomicU64::new(0)), blocked: Arc::clone(&blocked) });
+    let d = D::register(None, Counted { polls: Arc::new(AtomicU64::new(0)), blocked: Arc::clone(&blocked) });
     ParkDualTaskSystem::builder().workers(2).run(move || {
         blocked.store(1, Ordering::Relaxed);
         ParkDualTaskSystem::block_on(ParkDualTaskSystem::sleep(Duration::from_millis(50)));
