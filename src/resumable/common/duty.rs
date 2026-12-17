@@ -708,18 +708,17 @@ fn start_sync(d: &Arc<Inner>, by_keeper: bool, may_block: bool) -> bool {
         d2.running.store(false, Ordering::Release);
         replan(&d2);
     });
-    match host.start(job) {
-        Ok(()) => true,
-        Err(job) if may_block => {
-            host.run_blocking(job);
-            true
-        }
-        Err(job) => {
-            drop(job);
-            d.running.store(false, Ordering::Release);
-            false
-        }
-    }
+    let job = match host.start(job) {
+        Ok(()) => return true,
+        Err(job) if may_block => match host.run_blocking(job) {
+            Ok(()) => return true,
+            Err(job) => job,
+        },
+        Err(job) => job,
+    };
+    drop(job);
+    d.running.store(false, Ordering::Release);
+    false
 }
 
 /// A pool's seat for the keeper: sitting in it, the keeper is a worker of
@@ -875,7 +874,13 @@ impl DutyRegistry {
         };
         if !waiting.is_empty() || tasks {
             for d in &waiting {
-                start_sync(d, true, true);
+                // Not started: the keeper sits in a pool of the duty's
+                // system that no longer takes duty tasks (it shuts down,
+                // and the keeper leaves it soon).  Try again a little
+                // later.
+                if !start_sync(d, true, true) {
+                    d.ready.fetch_min(now_ns().saturating_add(SEAT_RETRY), Ordering::Relaxed);
+                }
             }
             // In a seat, the runs just started are duty tasks of its pool:
             // run them (and any others waiting) now.
@@ -1044,6 +1049,10 @@ impl DutyRegistry {
 /// How long past a timed worker's wake-up time the keeper still trusts it
 /// (it may have found work, or exited, without saying so yet).
 const TIMED_SLACK: u64 = 1_000_000;
+
+/// How soon the keeper in a seat retries a waiting duty its pool did not
+/// take (it is shutting down).
+const SEAT_RETRY: u64 = 100_000;
 
 /// The keeper stays awake for a duty someone is blocked on if it is due
 /// within this time (longer delays are left to a sleep's timer).
