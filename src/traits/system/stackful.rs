@@ -69,6 +69,12 @@ pub trait StackfulInitSystem: TaskSystem {
     fn start_duty_task(job: crate::traits::component::duty::DutyJob) -> Result<(), crate::traits::component::duty::DutyJob> {
         Err(job)
     }
+
+    /// Whether the calling thread works for a pool of this system (as a
+    /// worker, or as the duty keeper in its seat).
+    fn on_worker() -> bool {
+        false
+    }
 }
 
 /// Accumulates configuration for a [`StackfulInitSystem`] before bringing up

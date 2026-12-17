@@ -236,6 +236,10 @@ where
     fn start_duty_task(job: crate::traits::component::duty::DutyJob) -> Result<(), crate::traits::component::duty::DutyJob> {
         crate::resumable::stackful::duty_seat::start_duty_task::<S>(job)
     }
+
+    fn on_worker() -> bool {
+        <UltWorker<S> as crate::resumable::common::worker::WorkerOps<S>>::current().is_some()
+    }
 }
 
 /// Empty bundle: `SpawnableStackfulTaskSystem` is implemented directly (via `UltConfig`'s
