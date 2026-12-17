@@ -207,6 +207,10 @@ where
                 // SAFETY: `tag != ASYNC_TAG` means a `SuspendedTaskToken`
                 // was published by `wait_with`/`wait_with_cond`.
                 let c: SuspendedTaskToken<S::Desc> = unsafe { raw.into_typed() };
+                if crate::resumable::common::waker::of_other_pool::<S>(wk, &c) {
+                    // Never run another pool's task here: wake it there.
+                    return crate::resumable::common::waker::push_continuation::<S>(c);
+                }
                 wk.suspend_to_cont(c, |wk, prev| wk.push(prev.into()));
             }
             // Not a real continuation (or empty) — no context jump is
@@ -227,6 +231,10 @@ where
             Some((0, raw)) => {
                 // SAFETY: same provenance as `enter` above.
                 let c: SuspendedTaskToken<S::Desc> = unsafe { raw.into_typed() };
+                if crate::resumable::common::waker::of_other_pool::<S>(wk, &c) {
+                    // `self` parks, and `next` wakes in its own pool.
+                    return StackfulResumable::<S>::wait_with(self, move || crate::resumable::common::waker::push_continuation::<S>(c));
+                }
                 let slot = &self.state as *const AtomicTaggedSlot<2>;
                 wk.suspend_to_cont(c, move |_wk, prev| {
                     // SAFETY: `slot` outlives this callback (it's `self`'s

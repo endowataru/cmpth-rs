@@ -71,6 +71,12 @@ without a deprecation cycle (see README "Status").
 
 ### Fixed
 
+- **A task woken from another pool of the same system ran there.**  A
+  wake (`notify`, a waker, a lock's hand-off) from a worker pushed the
+  task onto that worker, or switched into it, even when the task belonged
+  to another live pool of the system (two `run`s on different threads):
+  it then finished in the wrong pool, whose teardown failed.  Such a task
+  now goes to its own pool's external queue.
 - **`init()` leaked its pool.**  Dropping the guard never freed the
   scheduler (workers, task pools and their stacks): the scheduler loop's
   abandoned frame kept two references to it.
