@@ -21,6 +21,19 @@ without a deprecation cycle (see README "Status").
 
 ### Changed
 
+- **Three kinds of duty.**  Every duty implements `DutyBase` (`type Time`,
+  `num_blocked()`, `HAS_NUM_BLOCKED`) and one of `Duty` (a `run` that
+  never waits), `SyncWaitingDuty` (a `run` that may wait like a task; on a
+  system, `WaitingDutySystem::register_sync_waiting` gives it a stack of
+  its own) or `AsyncWaitingDuty` (a `run` that is a future, whose segments
+  any runner runs once its waker fires).  `DutyService::register` takes a
+  `Duty`, `register_sync_waiting` and `register_async_waiting` the others;
+  `duty_fn` makes a closure a duty.  `Duty::blocked` is
+  `DutyBase::num_blocked`, `DutyWaitHint::blocked_hint` is
+  `set_num_blocked_hint`, and `register_duty` / `register_waiting` are
+  gone.  `PeriodicRun` is a struct implementing `Duty` and
+  `SyncWaitingDuty`.
+
 - **Duties name their next run, and run by cost.**  The core of
   `DutyService` is now `register(first, place, poll)`: `poll(now)` does its
   step and returns when it next becomes worth running, or `None` until
