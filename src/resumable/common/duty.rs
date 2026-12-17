@@ -8,29 +8,32 @@
 //!    where its idle policy already does something slow (yields its
 //!    thread, or goes to sleep), or a task's `yield_now`; the duties ready
 //!    there run in order of value, the parties blocked on each
-//!    ([`Duty::blocked`] and [`DutyWaitHint::blocked_hint`]) per
+//!    ([`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked) and [`DutyWaitHint::set_num_blocked_hint`]) per
 //!    nanosecond of its measured cost;
 //! 2. the keeper, a thread that runs a ready duty once the parties blocked
 //!    on it, times the time it has been ready, exceed its cost plus the
 //!    keeper's ([`DutyOptions::keeper_cost`]), or, with no one blocked,
 //!    after [`DutyOptions::idle_cap`].  It sleeps until then, except while
-//!    some duty reports parties blocked on it ([`Duty::blocked`]): then it
+//!    some duty reports parties blocked on it ([`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked)): then it
 //!    stays awake, yielding its CPU, since a sleep's timer is far coarser
 //!    than those delays.
 //!
-//! A duty that reports [`Duty::blocked`] is ready from its last run on
+//! A duty that reports [`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked) is ready from its last run on
 //! while that is above 0.
 //!
-//! A duty registered with [`DutyService::register_waiting`], whose poll
-//! may wait, only runs on the keeper: outside the registry's lock, so the
-//! workers keep running the other duties meanwhile, as soon as it is
-//! ready.
+//! A [`SyncWaitingDuty`], whose run may wait, only runs on the keeper:
+//! outside the registry's lock, so the workers keep running the other
+//! duties meanwhile, as soon as it is ready.  An [`AsyncWaitingDuty`]'s
+//! run is a future whose segments run like any other duty's runs, by
+//! whoever finds it ready; while its run is suspended, it is ready only
+//! once its waker fires.
 //!
 //! Busy workers never check, and neither does a worker between two tasks
 //! (fork-join code hits the idle loop between tasks): the scheduler's paths
 //! are unchanged up to the policy's yield, where a process without duties
-//! pays one relaxed load.  All polls run under one lock, so a dropped
-//! [`Duty`] is never polled again, and one duty's polls never overlap.
+//! pays one relaxed load.  All runs but a [`SyncWaitingDuty`]'s are under
+//! one lock, so a dropped duty never runs again, and one duty's runs never
+//! overlap.
 //!
 //! Times inside are nanoseconds since the first use; a [`RegistryClock`]
 //! converts its own times to that scale.
@@ -52,7 +55,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use crate::traits::{Duty, DutyClock, DutyHandleLike, DutyRequesterLike, DutyService, DutyStats, DutyWaitHint, TimeOf};
+use crate::traits::{AsyncWaitingDuty, Duty, DutyClock, DutyHandleLike, DutyRequesterLike, DutyService, DutyStats, DutyWaitHint, SyncWaitingDuty, TimeOf};
 
 /// "Never" as a time.
 const NEVER: u64 = u64::MAX;
@@ -88,59 +91,111 @@ impl RegistryClock for StdClock {
 
 /// A duty's work on the registry's nanoseconds.
 trait Work: Send + Sync {
-    /// Called only under the registry's lock.
-    fn poll(&self, now: u64) -> Option<u64>;
-    fn blocked(&self) -> u32;
+    /// One run (or, for a future, one segment of it).  Called only under
+    /// the registry's lock, or with `running` set for a waiting duty.
+    fn step(&self, now: u64, cx: &mut Context<'_>) -> Poll<Option<u64>>;
+    fn num_blocked(&self) -> u32;
 }
 
-/// A closure registered with [`DutyService::register`].
-struct FnWork<F>(UnsafeCell<F>);
+/// A [`Duty`] or [`SyncWaitingDuty`] on clock `C`.
+struct RunWork<C, D>(D, PhantomData<fn() -> C>);
 
-// SAFETY: the closure is only called under the registry's lock.
-unsafe impl<F: Send> Sync for FnWork<F> {}
-
-impl<F: FnMut(u64) -> Option<u64> + Send> Work for FnWork<F> {
-    fn poll(&self, now: u64) -> Option<u64> {
-        // SAFETY: under the registry's lock, so never two at once.
-        unsafe { (*self.0.get())(now) }
-    }
-
-    fn blocked(&self) -> u32 {
-        0
-    }
-}
-
-/// A [`Duty`] on clock `C`.
-struct DutyWork<C, D>(D, PhantomData<fn() -> C>);
-
-impl<C: RegistryClock, D: Duty<C::Time>> Work for DutyWork<C, D> {
-    fn poll(&self, now: u64) -> Option<u64> {
-        self.0.poll(C::from_ns(now)).map(C::to_ns)
+impl<C: RegistryClock, D: Duty<Time = C::Time>> Work for RunWork<C, Plain<D>> {
+    fn step(&self, now: u64, _cx: &mut Context<'_>) -> Poll<Option<u64>> {
+        Poll::Ready(self.0.0.run(C::from_ns(now)).map(C::to_ns))
     }
 
     #[inline]
-    fn blocked(&self) -> u32 {
-        self.0.blocked()
+    fn num_blocked(&self) -> u32 {
+        self.0.0.num_blocked()
+    }
+}
+
+impl<C: RegistryClock, D: SyncWaitingDuty<Time = C::Time>> Work for RunWork<C, Waiting<D>> {
+    fn step(&self, now: u64, _cx: &mut Context<'_>) -> Poll<Option<u64>> {
+        Poll::Ready(self.0.0.run(C::from_ns(now)).map(C::to_ns))
+    }
+
+    #[inline]
+    fn num_blocked(&self) -> u32 {
+        self.0.0.num_blocked()
+    }
+}
+
+struct Plain<D>(D);
+struct Waiting<D>(D);
+
+type RunFuture = Pin<Box<dyn Future<Output = Option<u64>> + Send>>;
+
+/// An [`AsyncWaitingDuty`] on clock `C`, with its run in progress.
+struct AsyncWork<C, D> {
+    duty: Arc<D>,
+    fut: UnsafeCell<Option<RunFuture>>,
+    _c: PhantomData<fn() -> C>,
+}
+
+// SAFETY: `fut` is only touched under the registry's lock.
+unsafe impl<C, D: Send + Sync> Sync for AsyncWork<C, D> {}
+
+impl<C: RegistryClock, D: AsyncWaitingDuty<Time = C::Time>> Work for AsyncWork<C, D> {
+    fn step(&self, now: u64, cx: &mut Context<'_>) -> Poll<Option<u64>> {
+        // SAFETY: under the registry's lock, so never two at once.
+        let slot = unsafe { &mut *self.fut.get() };
+        let fut = slot.get_or_insert_with(|| {
+            let f = Arc::clone(&self.duty).run(C::from_ns(now));
+            Box::pin(async move { f.await.map(C::to_ns) })
+        });
+        let r = fut.as_mut().poll(cx);
+        if r.is_ready() {
+            *slot = None;
+        }
+        r
+    }
+
+    #[inline]
+    fn num_blocked(&self) -> u32 {
+        self.duty.num_blocked()
+    }
+}
+
+/// Wakes an [`AsyncWaitingDuty`]'s run: makes the duty ready now.
+struct DutyWaker(std::sync::Weak<Inner>);
+
+impl std::task::Wake for DutyWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(i) = self.0.upgrade() {
+            i.request(now_ns());
+        }
     }
 }
 
 struct Inner {
     home: &'static DutyRegistry,
     work: Box<dyn Work>,
-    /// Whether `work` reports who is blocked on it ([`Duty::blocked`]).
+    /// Whether `work` reports who is blocked on it
+    /// ([`DutyBase::HAS_NUM_BLOCKED`]).
     pulls: bool,
-    /// Its poll may wait ([`DutyService::register_waiting`]): the keeper
-    /// runs it outside the registry's lock ...
+    /// Its run may wait ([`SyncWaitingDuty`]): the keeper runs it outside
+    /// the registry's lock ...
     waits: bool,
     /// ... flagged here meanwhile (set under the lock), so that a drop
     /// waits for the run to end.
     running: AtomicBool,
+    /// An [`AsyncWaitingDuty`]'s run is suspended: it becomes runnable
+    /// only when its waker fires (or as requested).
+    pending: AtomicBool,
+    /// The waker of an [`AsyncWaitingDuty`]'s run.
+    waker: Option<Waker>,
     /// When it becomes runnable; `NEVER` if not planned.
     ready: AtomicU64,
     /// When its last poll ended.
     last: AtomicU64,
     /// Parties that may be blocked on it once it is due
-    /// ([`DutyWaitHint::blocked_hint`]).
+    /// ([`DutyWaitHint::set_num_blocked_hint`]).
     hint: AtomicU32,
     /// Moving average of a poll's cost, nanoseconds.
     cost: AtomicU64,
@@ -149,9 +204,9 @@ struct Inner {
 }
 
 impl Inner {
-    /// Parties it reports blocked on it ([`Duty::blocked`]).
+    /// Parties it reports blocked on it ([`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked)).
     fn pulled(&self) -> u32 {
-        if self.pulls { self.work.blocked() } else { 0 }
+        if self.pulls { self.work.num_blocked() } else { 0 }
     }
 
     /// Parties blocked until it runs.
@@ -160,10 +215,11 @@ impl Inner {
     }
 
     /// When it became runnable: as planned, or since its last run while
-    /// it reports parties blocked on it.
+    /// it reports parties blocked on it (but a suspended future's run
+    /// waits for its waker).
     fn ready(&self) -> u64 {
         let ready = self.ready.load(Ordering::Relaxed);
-        if self.pulled() != 0 { ready.min(self.last.load(Ordering::Relaxed)) } else { ready }
+        if self.pulled() != 0 && !self.pending.load(Ordering::Relaxed) { ready.min(self.last.load(Ordering::Relaxed)) } else { ready }
     }
 
     /// When the keeper should run it: once the blocked parties' lost time
@@ -211,14 +267,14 @@ impl<C> Clone for DutyRequester<C> {
 }
 
 impl<C: RegistryClock> DutyWaitHint for DutyHandle<C> {
-    fn blocked_hint(&self, n: u32) {
+    fn set_num_blocked_hint(&self, n: u32) {
         self.0.hint.store(n, Ordering::Relaxed);
         replan(&self.0);
     }
 }
 
 impl<C: RegistryClock> DutyWaitHint for DutyRequester<C> {
-    fn blocked_hint(&self, n: u32) {
+    fn set_num_blocked_hint(&self, n: u32) {
         self.0.hint.store(n, Ordering::Relaxed);
         replan(&self.0);
     }
@@ -346,7 +402,7 @@ pub struct DutyRegistry {
     keeper: OnceLock<std::thread::Thread>,
     /// Number of registered duties.
     active: AtomicUsize,
-    /// Number of registered duties that report [`Duty::blocked`].
+    /// Number of registered duties that report [`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked).
     pulls: AtomicUsize,
     /// Earliest time some duty is half due, as of its last poll (touches
     /// only make it later; a request lowers it): idle
@@ -398,41 +454,43 @@ impl DutyRegistry {
     }
 
     /// [`DutyService::register`] in this registry, on clock `C`.
-    pub fn register<C: RegistryClock>(
+    pub fn register<C: RegistryClock, D: Duty<Time = C::Time>>(&'static self, first: Option<C::Time>, duty: D) -> DutyHandle<C> {
+        let w = RunWork::<C, _>(Plain(duty), PhantomData);
+        DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::Plain), PhantomData)
+    }
+
+    /// [`DutyService::register_sync_waiting`] in this registry, on clock
+    /// `C`.
+    pub fn register_sync_waiting<C: RegistryClock, D: SyncWaitingDuty<Time = C::Time>>(
         &'static self,
         first: Option<C::Time>,
-        mut poll: impl FnMut(C::Time) -> Option<C::Time> + Send + 'static,
+        duty: D,
     ) -> DutyHandle<C> {
-        let first = first.map(C::to_ns);
-        let w = FnWork(UnsafeCell::new(move |now| poll(C::from_ns(now)).map(C::to_ns)));
-        DutyHandle(self.register_ns(first, Box::new(w), false, false), PhantomData)
+        let w = RunWork::<C, _>(Waiting(duty), PhantomData);
+        DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::SyncWaiting), PhantomData)
     }
 
-    /// [`DutyService::register_waiting`] in this registry, on clock `C`.
-    pub fn register_waiting<C: RegistryClock>(
+    /// [`DutyService::register_async_waiting`] in this registry, on clock
+    /// `C`.
+    pub fn register_async_waiting<C: RegistryClock, D: AsyncWaitingDuty<Time = C::Time>>(
         &'static self,
         first: Option<C::Time>,
-        mut poll: impl FnMut(C::Time) -> Option<C::Time> + Send + 'static,
+        duty: D,
     ) -> DutyHandle<C> {
-        let first = first.map(C::to_ns);
-        let w = FnWork(UnsafeCell::new(move |now| poll(C::from_ns(now)).map(C::to_ns)));
-        DutyHandle(self.register_ns(first, Box::new(w), false, true), PhantomData)
+        let w = AsyncWork::<C, D> { duty: Arc::new(duty), fut: UnsafeCell::new(None), _c: PhantomData };
+        DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::AsyncWaiting), PhantomData)
     }
 
-    /// [`DutyService::register_duty`] in this registry, on clock `C`.
-    pub fn register_duty<C: RegistryClock>(&'static self, first: Option<C::Time>, duty: impl Duty<C::Time>) -> DutyHandle<C> {
-        let first = first.map(C::to_ns);
-        DutyHandle(self.register_ns(first, Box::new(DutyWork::<C, _>(duty, PhantomData)), true, false), PhantomData)
-    }
-
-    fn register_ns(&'static self, first: Option<u64>, work: Box<dyn Work>, pulls: bool, waits: bool) -> Arc<Inner> {
+    fn register_ns(&'static self, first: Option<u64>, work: Box<dyn Work>, pulls: bool, kind: Kind) -> Arc<Inner> {
         let ready = first.unwrap_or(NEVER);
-        let inner = Arc::new(Inner {
+        let inner = Arc::new_cyclic(|me| Inner {
             home: self,
             work,
             pulls,
-            waits,
+            waits: kind == Kind::SyncWaiting,
             running: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            waker: (kind == Kind::AsyncWaiting).then(|| Waker::from(Arc::new(DutyWaker(me.clone())))),
             ready: AtomicU64::new(ready),
             last: AtomicU64::new(0),
             hint: AtomicU32::new(0),
@@ -470,21 +528,28 @@ pub trait DutyDomain: Send + Sync + 'static {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    SyncWaiting,
+    AsyncWaiting,
+}
+
 impl<D: DutyDomain> DutyService for D {
     type Clock = D::Clock;
     type Handle = DutyHandle<D::Clock>;
     type Sleep = Sleep;
 
-    fn register(first: Option<TimeOf<D>>, poll: impl FnMut(TimeOf<D>) -> Option<TimeOf<D>> + Send + 'static) -> DutyHandle<D::Clock> {
-        D::registry().register::<D::Clock>(first, poll)
+    fn register(first: Option<TimeOf<D>>, duty: impl Duty<Time = TimeOf<D>>) -> DutyHandle<D::Clock> {
+        D::registry().register::<D::Clock, _>(first, duty)
     }
 
-    fn register_duty(first: Option<TimeOf<D>>, duty: impl Duty<TimeOf<D>>) -> DutyHandle<D::Clock> {
-        D::registry().register_duty::<D::Clock>(first, duty)
+    fn register_sync_waiting(first: Option<TimeOf<D>>, duty: impl SyncWaitingDuty<Time = TimeOf<D>>) -> DutyHandle<D::Clock> {
+        D::registry().register_sync_waiting::<D::Clock, _>(first, duty)
     }
 
-    fn register_waiting(first: Option<TimeOf<D>>, poll: impl FnMut(TimeOf<D>) -> Option<TimeOf<D>> + Send + 'static) -> DutyHandle<D::Clock> {
-        D::registry().register_waiting::<D::Clock>(first, poll)
+    fn register_async_waiting(first: Option<TimeOf<D>>, duty: impl AsyncWaitingDuty<Time = TimeOf<D>>) -> DutyHandle<D::Clock> {
+        D::registry().register_async_waiting::<D::Clock, _>(first, duty)
     }
 
     /// The timers are a duty of the process-wide registry, whichever the
@@ -558,21 +623,30 @@ fn replan(i: &Inner) {
     }
 }
 
-/// Run `d`'s poll (registry lock held, or `d.running` set for a waiting
-/// duty) and plan its next run.  A request
-/// made before the poll starts is cleared with the plan: the poll
-/// satisfies it.  One made during the poll stays.
+/// Run `d` (registry lock held, or `d.running` set for a waiting duty)
+/// and plan its next run.  A request made before the run starts is
+/// cleared with the plan: the run satisfies it.  One made during the run
+/// stays, and so does a wake of a future's run during its segment.
 fn run(d: &Inner, by_keeper: bool) {
     d.ready.store(NEVER, Ordering::Relaxed);
     let t0 = now_ns();
-    let next = d.work.poll(t0);
+    let step = match &d.waker {
+        Some(w) => d.work.step(t0, &mut Context::from_waker(w)),
+        None => d.work.step(t0, &mut Context::from_waker(Waker::noop())),
+    };
     let t1 = now_ns();
-    d.last.store(t1, Ordering::Relaxed);
     let c = t1.saturating_sub(t0);
     let avg = d.cost.load(Ordering::Relaxed);
     d.cost.store((avg * 7 + c) / 8, Ordering::Relaxed);
-    if let Some(t) = next {
-        d.ready.fetch_min(t, Ordering::Relaxed);
+    match step {
+        Poll::Ready(next) => {
+            d.pending.store(false, Ordering::Relaxed);
+            d.last.store(t1, Ordering::Relaxed);
+            if let Some(t) = next {
+                d.ready.fetch_min(t, Ordering::Relaxed);
+            }
+        }
+        Poll::Pending => d.pending.store(true, Ordering::Relaxed),
     }
     let c = if by_keeper { &d.keeper_polls } else { &d.worker_polls };
     c.fetch_add(1, Ordering::Relaxed);
@@ -833,14 +907,27 @@ fn timers() -> &'static Timers {
     // Never dropped: the timers live as long as the process.
     // A sleeper is blocked on every timer.
     t.duty.get_or_init(|| {
-        let d = DutyRegistry::global().register_ns(None, Box::new(FnWork(UnsafeCell::new(fire_timers))), false, false);
+        let d = DutyRegistry::global().register_ns(None, Box::new(TimerWork), false, Kind::Plain);
         d.hint.store(1, Ordering::Relaxed);
         d
     });
     t
 }
 
-/// The timer duty's poll: wake every sleeper whose time has come; the next
+/// The timer duty, on the registry's nanoseconds.
+struct TimerWork;
+
+impl Work for TimerWork {
+    fn step(&self, now: u64, _cx: &mut Context<'_>) -> Poll<Option<u64>> {
+        Poll::Ready(fire_timers(now))
+    }
+
+    fn num_blocked(&self) -> u32 {
+        0
+    }
+}
+
+/// The timer duty's run: wake every sleeper whose time has come; the next
 /// run is the earliest time left.
 fn fire_timers(now: u64) -> Option<u64> {
     let t = TIMERS.get().unwrap();

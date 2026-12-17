@@ -2,36 +2,50 @@
 //! will announce its result (a transport's progress engine that serves
 //! other processes, requests whose completion only a poll detects, timers).
 //!
-//! The core is small.  A duty is a `poll` that says when it next becomes
-//! worth running ([`DutyService::register`] returns the handle), and anyone
-//! may ask for a run earlier ([`DutyHandleLike::request`]).  Times are on
-//! the service's own clock ([`DutyClock`]), so a service may use whatever
+//! The core is small.  A duty's `run` says when it next becomes worth
+//! running ([`DutyService::register`] returns the handle), and anyone may
+//! ask for a run earlier ([`DutyHandleLike::request`]).  Times are on the
+//! service's own clock ([`DutyClock`]), so a service may use whatever
 //! clock it likes behind the same calls.
 //!
-//! Times are hints, not deadlines: nothing breaks if a poll runs late, the
-//! program only takes longer.  Who runs a poll, and when, is the service's
+//! Times are hints, not deadlines: nothing breaks if a run comes late, the
+//! program only takes longer.  Who runs a duty, and when, is the service's
 //! business, decided by cost: running it is worth more the more parties
-//! are blocked until it runs ([`Duty::blocked`], [`DutyWaitHint`]) and the
-//! cheaper it is, and costs whatever the runner gives up (nothing for an
-//! idle worker).
+//! are blocked until it runs ([`DutyBase::num_blocked`],
+//! [`DutyWaitHint::set_num_blocked_hint`]) and the cheaper it is, and costs
+//! whatever the runner gives up (nothing for an idle worker).
+//!
+//! # Three kinds
+//!
+//! Every duty implements [`DutyBase`] (its clock's time, and how many are
+//! blocked on it) and one of:
+//!
+//! - [`Duty`]: a run that never waits.  It returns promptly; it never
+//!   blocks or suspends, calls no function of the scheduler (`block_on`,
+//!   `yield_now`, a task system's locks, `spawn`), and takes only locks no
+//!   task holds across a wait.  It may run on a task, on a worker between
+//!   tasks, or on a thread that is no worker at all.
+//! - [`SyncWaitingDuty`]: a run that may wait like a task does (transport
+//!   operations through `block_on`, the system's locks, [`sleep`](DutyService::sleep)).
+//!   It needs a stack of its own: registered through
+//!   [`WaitingDutySystem::register_sync_waiting`](crate::traits::WaitingDutySystem::register_sync_waiting),
+//!   its waits suspend it, and the other duties keep running meanwhile.
+//! - [`AsyncWaitingDuty`]: a run that is a future.  Each poll of it is a
+//!   segment that never waits, so any runner may run the next segment once
+//!   its waker fires.
+//!
+//! Runs of one duty never overlap.
 //!
 //! [`PeriodicDuty`] builds the common shapes on that core: an obligation
 //! to run every period with backoff ([`DutyService::duty`]), deadlines and
-//! touches.
-//!
-//! # The poll's contract
-//!
-//! `poll` returns promptly; it never blocks or suspends, calls no function
-//! of the scheduler (`block_on`, `yield_now`, a task system's locks,
-//! `spawn`), and takes only locks no task holds across a wait.  It may run
-//! on a task, on a worker between tasks, or on a thread that is no worker
-//! at all.  Polls of one duty never overlap.
+//! touches.  [`duty_fn`] makes a closure a duty.
 
 use std::fmt::Debug;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::ops::{Add, Sub};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// A duty service's monotonic clock.  Implementations may differ (std
@@ -43,7 +57,7 @@ pub trait DutyClock: Send + Sync + 'static {
     fn now() -> Self::Time;
 }
 
-/// A registered duty; dropping it unregisters it, and its `poll` never runs
+/// A registered duty; dropping it unregisters it, and the duty never runs
 /// again after the drop returns.
 pub trait DutyHandleLike: DutyWaitHint + Send + Sync + 'static {
     type Time;
@@ -51,19 +65,20 @@ pub trait DutyHandleLike: DutyWaitHint + Send + Sync + 'static {
 
     /// Ask for a run from `at` on.  Only ever brings the next run forward,
     /// so requests from several threads never cancel one another; a
-    /// request made before a poll starts is satisfied by that poll.
+    /// request made before a run starts is satisfied by that run.
     fn request(&self, at: Self::Time);
 
     /// A handle that can only request, for code that does not own the duty.
     fn requester(&self) -> Self::Requester;
 
-    /// How often the poll ran, by whom (zero if the service does not count).
+    /// How often the duty ran, by whom (zero if the service does not
+    /// count).
     fn stats(&self) -> DutyStats {
         DutyStats::default()
     }
 }
 
-/// How often a duty's `poll` ran, by whom.
+/// How often a duty ran, by whom (for a waiting duty: its segments).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DutyStats {
     pub keeper_polls: u64,
@@ -74,10 +89,10 @@ pub struct DutyStats {
 /// worth.
 pub trait DutyWaitHint {
     /// How many parties may be blocked until it runs once the time its
-    /// poll named has come, e.g. other processes waiting on this one's
-    /// progress; 0 if none or unknown.  Unlike [`Duty::blocked`], it does
-    /// not make the duty ready.
-    fn blocked_hint(&self, n: u32);
+    /// run named has come, e.g. other processes waiting on this one's
+    /// progress; 0 if none or unknown.  Unlike [`DutyBase::num_blocked`],
+    /// it does not make the duty ready.
+    fn set_num_blocked_hint(&self, n: u32);
 }
 
 /// See [`DutyHandleLike::requester`].  Requesting a dropped duty does
@@ -89,13 +104,15 @@ pub trait DutyRequesterLike: DutyWaitHint + Clone + Send + Sync + 'static {
     fn request(&self, at: Self::Time);
 }
 
-/// A duty's work, registered with [`DutyService::register_duty`]: the
-/// form for a duty that knows who waits for it.
-pub trait Duty<T>: Send + Sync + 'static {
-    /// Run once (see the poll's contract above).  Returns when the next
-    /// run becomes worth it even if no one is blocked on it (`None`: only
-    /// while someone is, or once requested).
-    fn poll(&self, now: T) -> Option<T>;
+/// What every kind of duty has: the time it names runs in, and how many
+/// are blocked on it.
+pub trait DutyBase: Send + Sync + 'static {
+    /// The time of the clock of the service it is registered with.
+    type Time: Copy + Send + 'static;
+
+    /// Whether [`num_blocked`](Self::num_blocked) may be above 0: if not,
+    /// the service never reads it.
+    const HAS_NUM_BLOCKED: bool = false;
 
     /// How many parties are blocked until it runs, now.  The service reads
     /// it when it decides what to run, so it must be cheap and lock-free
@@ -103,8 +120,71 @@ pub trait Duty<T>: Send + Sync + 'static {
     /// last run on, and worth running the more, the larger it is; a rise
     /// from 0 is seen when the service next looks, so call
     /// [`DutyHandleLike::request`] then if it must be seen at once.
-    fn blocked(&self) -> u32 {
+    fn num_blocked(&self) -> u32 {
         0
+    }
+}
+
+/// A duty whose run never waits (see the module doc).
+pub trait Duty: DutyBase {
+    /// Run once.  Returns when the next run becomes worth it even if no
+    /// one is blocked on it (`None`: only while someone is, or once
+    /// requested).
+    fn run(&self, now: Self::Time) -> Option<Self::Time>;
+}
+
+/// A duty whose run may wait like a task (see the module doc).
+pub trait SyncWaitingDuty: DutyBase {
+    /// Run once, on a stack of its own; see [`Duty::run`].
+    fn run(&self, now: Self::Time) -> Option<Self::Time>;
+}
+
+/// A duty whose run is a future (see the module doc).
+pub trait AsyncWaitingDuty: DutyBase {
+    /// Start a run; the future's output is what [`Duty::run`] returns.
+    fn run(self: Arc<Self>, now: Self::Time) -> impl Future<Output = Option<Self::Time>> + Send + 'static;
+}
+
+/// A closure as a duty: [`Duty`] and [`SyncWaitingDuty`] alike, reporting
+/// no one blocked.  See [`duty_fn`].
+pub struct FnDuty<T, F> {
+    f: std::cell::UnsafeCell<F>,
+    busy: AtomicBool,
+    _t: PhantomData<fn(T) -> T>,
+}
+
+// SAFETY: `f` is only called with `busy` taken.
+unsafe impl<T, F: Send> Sync for FnDuty<T, F> {}
+
+/// Make `f` a duty: it gets the current time and returns its next run.
+pub fn duty_fn<T, F: FnMut(T) -> Option<T> + Send + 'static>(f: F) -> FnDuty<T, F> {
+    FnDuty { f: std::cell::UnsafeCell::new(f), busy: AtomicBool::new(false), _t: PhantomData }
+}
+
+impl<T, F: FnMut(T) -> Option<T>> FnDuty<T, F> {
+    fn call(&self, now: T) -> Option<T> {
+        // Runs never overlap (the service's contract); a check, not a lock.
+        assert!(!self.busy.swap(true, Ordering::Acquire), "cmpth: overlapping runs of one duty");
+        // SAFETY: `busy` makes this the only call in progress.
+        let r = unsafe { (*self.f.get())(now) };
+        self.busy.store(false, Ordering::Release);
+        r
+    }
+}
+
+impl<T: Copy + Send + 'static, F: FnMut(T) -> Option<T> + Send + 'static> DutyBase for FnDuty<T, F> {
+    type Time = T;
+}
+
+impl<T: Copy + Send + 'static, F: FnMut(T) -> Option<T> + Send + 'static> Duty for FnDuty<T, F> {
+    fn run(&self, now: T) -> Option<T> {
+        self.call(now)
+    }
+}
+
+impl<T: Copy + Send + 'static, F: FnMut(T) -> Option<T> + Send + 'static> SyncWaitingDuty for FnDuty<T, F> {
+    fn run(&self, now: T) -> Option<T> {
+        self.call(now)
     }
 }
 
@@ -114,25 +194,21 @@ pub trait DutyService: Send + Sync + 'static {
     type Handle: DutyHandleLike<Time = TimeOf<Self>>;
     type Sleep: Future<Output = ()> + Send + 'static;
 
-    /// Register `poll`: it becomes worth running at `first` (`None`: once
-    /// requested), then at what each run returns (`None`: once requested).
-    /// It gets the current time.
-    fn register(first: Option<TimeOf<Self>>, poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static) -> Self::Handle;
+    /// Register `duty`: it becomes worth running at `first` (`None`: once
+    /// requested, or once someone is blocked on it), then at what each run
+    /// returns.
+    fn register(first: Option<TimeOf<Self>>, duty: impl Duty<Time = TimeOf<Self>>) -> Self::Handle;
 
-    /// Register a duty whose `poll` may wait (block, or suspend the task
-    /// it runs on: transport operations, locks, [`sleep`](Self::sleep)),
-    /// breaking the poll's contract above on that point only.  It runs only
-    /// on the service's own threads, never on a worker of a pool, and
-    /// while it waits the service's other duties keep running.  Here the
-    /// run blocks the service's thread; code on a system registers it
-    /// through
-    /// [`WaitingDutySystem::register_waiting`](crate::traits::WaitingDutySystem::register_waiting)
-    /// instead, which makes the run a task that suspends.
-    fn register_waiting(first: Option<TimeOf<Self>>, poll: impl FnMut(TimeOf<Self>) -> Option<TimeOf<Self>> + Send + 'static) -> Self::Handle;
+    /// Register a duty whose run may wait.  Here it runs only on the
+    /// service's own threads, blocking one meanwhile; code on a system
+    /// registers it through
+    /// [`WaitingDutySystem::register_sync_waiting`](crate::traits::WaitingDutySystem::register_sync_waiting)
+    /// instead, which gives the run a stack of its own.
+    fn register_sync_waiting(first: Option<TimeOf<Self>>, duty: impl SyncWaitingDuty<Time = TimeOf<Self>>) -> Self::Handle;
 
-    /// Register `duty`: like [`register`](Self::register), and it says
-    /// itself how many are blocked on it ([`Duty::blocked`]).
-    fn register_duty(first: Option<TimeOf<Self>>, duty: impl Duty<TimeOf<Self>>) -> Self::Handle;
+    /// Register a duty whose run is a future: any runner runs its next
+    /// segment once its waker fires.
+    fn register_async_waiting(first: Option<TimeOf<Self>>, duty: impl AsyncWaitingDuty<Time = TimeOf<Self>>) -> Self::Handle;
 
     /// A future that resolves after `d`: the task suspends meanwhile, and
     /// whoever runs the duties wakes it.
@@ -279,9 +355,9 @@ impl<D: DutyService> PeriodicDuty<D> {
     }
 
     /// [`new`](Self::new) with `poll` allowed to wait (see
-    /// [`DutyService::register_waiting`]).
+    /// [`DutyService::register_sync_waiting`]).
     pub fn waiting(period: Option<(Duration, Duration)>, poll: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self::with_register(period, poll, |first, run| D::register_waiting(first, run))
+        Self::with_register(period, poll, |first, run| D::register_sync_waiting(first, run))
     }
 
     /// [`new`](Self::new), registered by `register` (given the first run
@@ -308,11 +384,11 @@ impl<D: DutyService> PeriodicDuty<D> {
             deadline: AtomicU64::new(NEVER),
             idle_polls: AtomicU32::new(0),
         });
-        let s = Arc::clone(&state);
-        let handle = register(state.due(), Box::new(move |now| s.run(now, &poll)));
+        let run = PeriodicRun { state: Arc::clone(&state), poll: Box::new(poll) };
+        let handle = register(state.due(), run);
         // An obligation stands for parties elsewhere that may be blocked on
         // it (other processes waiting on this one's progress).
-        handle.blocked_hint(u32::from(period.is_some()));
+        handle.set_num_blocked_hint(u32::from(period.is_some()));
         PeriodicDuty { state, handle }
     }
 
@@ -324,8 +400,28 @@ impl<D: DutyService> PeriodicDuty<D> {
     }
 }
 
-/// One run of a [`PeriodicDuty`], as registered.
-pub type PeriodicRun<D> = Box<dyn FnMut(TimeOf<D>) -> Option<TimeOf<D>> + Send>;
+/// A [`PeriodicDuty`]'s work as registered: a [`Duty`], or a
+/// [`SyncWaitingDuty`] if its `poll` may wait.
+pub struct PeriodicRun<D: DutyService> {
+    state: Arc<PState<D>>,
+    poll: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl<D: DutyService> DutyBase for PeriodicRun<D> {
+    type Time = TimeOf<D>;
+}
+
+impl<D: DutyService> Duty for PeriodicRun<D> {
+    fn run(&self, now: TimeOf<D>) -> Option<TimeOf<D>> {
+        self.state.run(now, &*self.poll)
+    }
+}
+
+impl<D: DutyService> SyncWaitingDuty for PeriodicRun<D> {
+    fn run(&self, now: TimeOf<D>) -> Option<TimeOf<D>> {
+        self.state.run(now, &*self.poll)
+    }
+}
 
 /// A registered [`PeriodicDuty`]: the interface code that keeps a resource
 /// progressing uses.
@@ -389,7 +485,7 @@ impl<D: DutyService> DutyLike for PeriodicDuty<D> {
         s.max.store(max, Ordering::Relaxed);
         s.period.store(min, Ordering::Relaxed);
         s.idle_polls.store(0, Ordering::Relaxed);
-        self.handle.blocked_hint(u32::from(period.is_some()));
+        self.handle.set_num_blocked_hint(u32::from(period.is_some()));
         self.replan();
     }
 

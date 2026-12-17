@@ -1,12 +1,13 @@
-//! A duty whose poll waits ([`cmpth::WaitingDutySystem`]): its run is a
-//! task that suspends while it waits, and the other duties keep running
+//! Duties whose run waits: a [`cmpth::SyncWaitingDuty`]'s run is a task
+//! that suspends while it waits, and an [`cmpth::AsyncWaitingDuty`]'s a
+//! future whose segments any runner runs; the other duties keep running
 //! meanwhile, with no pool of the program's own.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use cmpth::{BlockOnSystem, DutyClock, DutyHandleLike, DutyService, DutySystem, ParkDualTaskSystem, StackfulSyncSystem, WaitingDutySystem};
+use cmpth::{duty_fn, BlockOnSystem, DutyClock, DutyHandleLike, DutyService, DutySystem, ParkDualTaskSystem, StackfulSyncSystem, WaitingDutySystem};
 use cmpth::traits::StackfulMutex;
 
 type Sys = ParkDualTaskSystem;
@@ -17,10 +18,10 @@ fn waiting_duty_suspends() {
     // A plain duty, every 100 us.
     let polls = Arc::new(AtomicU64::new(0));
     let p2 = Arc::clone(&polls);
-    let plain = D::register(Some(<D as DutyService>::Clock::now()), move |now| {
+    let plain = D::register(Some(<D as DutyService>::Clock::now()), duty_fn(move |now| {
         p2.fetch_add(1, Ordering::Relaxed);
         Some(now + Duration::from_micros(100))
-    });
+    }));
 
     // A waiting duty: once, sleeps 50 ms (a lock taken across the wait),
     // and records how many plain polls ran meanwhile.
@@ -28,14 +29,14 @@ fn waiting_duty_suspends() {
     let (l2, p3) = (Arc::clone(&lock), Arc::clone(&polls));
     let during = Arc::new(AtomicU64::new(u64::MAX));
     let d2 = Arc::clone(&during);
-    let waiting = Sys::register_waiting(Some(<D as DutyService>::Clock::now()), move |_now| {
+    let waiting = Sys::register_sync_waiting(Some(<D as DutyService>::Clock::now()), duty_fn(move |_now| {
         let mut g = l2.lock();
         let before = p3.load(Ordering::Relaxed);
         Sys::block_on(Sys::sleep(Duration::from_millis(50)));
         *g += 1;
         d2.store(p3.load(Ordering::Relaxed) - before, Ordering::Relaxed);
         None
-    });
+    }));
     let t0 = Instant::now();
     while during.load(Ordering::Relaxed) == u64::MAX {
         assert!(t0.elapsed() < Duration::from_secs(5), "the waiting duty never finished");
@@ -61,7 +62,7 @@ fn waiting_duty_stays_in_its_pool() {
     let held = Arc::new(AtomicBool::new(false));
     let threads = Arc::new(std::sync::Mutex::new(None));
     let (l2, h2, t2) = (Arc::clone(&lock), Arc::clone(&held), Arc::clone(&threads));
-    let waiting = Sys::register_waiting(None, move |_now| {
+    let waiting = Sys::register_sync_waiting(None, duty_fn(move |_now| {
         let before = std::thread::current().id();
         while !h2.load(Ordering::Acquire) {
             Sys::block_on(Sys::sleep(Duration::from_micros(100)));
@@ -70,7 +71,7 @@ fn waiting_duty_stays_in_its_pool() {
         *g += 1;
         *t2.lock().unwrap() = Some((before, std::thread::current().id()));
         None
-    });
+    }));
     let (l3, h3) = (Arc::clone(&lock), Arc::clone(&held));
     let w = Arc::new(waiting);
     let w2 = Arc::clone(&w);
@@ -110,4 +111,60 @@ fn waiting_duty_stays_in_its_pool() {
     let (before, after) = threads.lock().unwrap().unwrap();
     assert_eq!(before, after, "the waiting duty resumed on another pool's thread");
     drop(w);
+}
+
+/// An async waiting duty: one run sleeps twice; the plain duty keeps
+/// running meanwhile, and the run's segments are woken by its waker,
+/// without requests.
+#[test]
+fn async_waiting_duty_segments() {
+    use cmpth::{AsyncWaitingDuty, DutyBase};
+    struct Twice {
+        segs_done: Arc<AtomicU64>,
+        polls: Arc<AtomicU64>,
+        during: Arc<AtomicU64>,
+    }
+    impl DutyBase for Twice {
+        type Time = Instant;
+    }
+    impl AsyncWaitingDuty for Twice {
+        fn run(self: Arc<Self>, _now: Instant) -> impl std::future::Future<Output = Option<Instant>> + Send + 'static {
+            async move {
+                let before = self.polls.load(Ordering::Relaxed);
+                Sys::sleep(Duration::from_millis(20)).await;
+                self.segs_done.fetch_add(1, Ordering::Relaxed);
+                Sys::sleep(Duration::from_millis(20)).await;
+                self.segs_done.fetch_add(1, Ordering::Relaxed);
+                self.during.store(self.polls.load(Ordering::Relaxed) - before, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+    let polls = Arc::new(AtomicU64::new(0));
+    let p2 = Arc::clone(&polls);
+    let plain = D::register(Some(<D as DutyService>::Clock::now()), duty_fn(move |now| {
+        p2.fetch_add(1, Ordering::Relaxed);
+        Some(now + Duration::from_micros(100))
+    }));
+    let segs_done = Arc::new(AtomicU64::new(0));
+    let during = Arc::new(AtomicU64::new(u64::MAX));
+    let h = D::register_async_waiting(
+        Some(<D as DutyService>::Clock::now()),
+        Twice { segs_done: Arc::clone(&segs_done), polls: Arc::clone(&polls), during: Arc::clone(&during) },
+    );
+    let t0 = Instant::now();
+    while during.load(Ordering::Relaxed) == u64::MAX {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the async run never finished ({} segments)", segs_done.load(Ordering::Relaxed));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let n = during.load(Ordering::Relaxed);
+    assert!(n >= 20, "{n} plain polls during the async run");
+    // Three segments: start, after each sleep.
+    let st = h.stats();
+    assert_eq!(st.keeper_polls + st.worker_polls, 3, "{st:?}");
+    // Done, and it named no next run: it stays still.
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(h.stats().keeper_polls + h.stats().worker_polls, 3);
+    drop(h);
+    drop(plain);
 }
