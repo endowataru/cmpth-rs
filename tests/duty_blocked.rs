@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    Duty, DutyClock, DutyDomain, DutyHandleLike, DutyOptions, DutyPlace, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
+    Duty, DutyClock, DutyDomain, DutyHandleLike, DutyOptions, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
     StackfulBuilder, StackfulInitSystem, StdClock,
 };
 
@@ -62,7 +62,6 @@ fn yields_run_a_duty_with_blocked_parties() {
     let polls = Arc::new(AtomicU64::new(0));
     let d = SlowKeeperDuties::register_duty(
         None,
-        DutyPlace::Anywhere,
         FlagDuty { blocked: Arc::clone(&blocked), flag: Arc::clone(&flag), polls: Arc::clone(&polls) },
     );
     let t0 = Instant::now();
@@ -113,7 +112,6 @@ fn keeper_runs_a_duty_with_blocked_parties() {
     let polls = Arc::new(AtomicU64::new(0));
     let d = D::register_duty(
         None,
-        DutyPlace::Anywhere,
         FlagDuty { blocked: Arc::clone(&blocked), flag: Arc::clone(&flag), polls: Arc::clone(&polls) },
     );
     // No workers at all: the keeper runs it once someone is blocked and it

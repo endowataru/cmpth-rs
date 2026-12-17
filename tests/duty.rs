@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    BlockOnSystem, Duty, DutyClock, DutyLike, DutyPlace, DutyService, DutySystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem, StackfulBuilder,
+    BlockOnSystem, Duty, DutyClock, DutyLike, DutyService, DutySystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem, StackfulBuilder,
     StackfulInitSystem,
 };
 
@@ -39,7 +39,7 @@ fn duties() {
     // (Bounds are loose: on a loaded machine timers fire late.)
     let n = Arc::new(AtomicU64::new(0));
     let n2 = Arc::clone(&n);
-    let d = ParkDualTaskSystem::duty(Duration::from_micros(200), Duration::from_micros(200), DutyPlace::Anywhere, move || {
+    let d = ParkDualTaskSystem::duty(Duration::from_micros(200), Duration::from_micros(200), move || {
         n2.fetch_add(1, Ordering::Relaxed);
         true
     });
@@ -68,7 +68,7 @@ fn duties() {
     // Nothing to do: the period backs off to its maximum.
     let m = Arc::new(AtomicU64::new(0));
     let m2 = Arc::clone(&m);
-    let d = ParkDualTaskSystem::duty(Duration::from_micros(100), Duration::from_millis(10), DutyPlace::Keeper, move || {
+    let d = ParkDualTaskSystem::duty(Duration::from_micros(100), Duration::from_millis(10), move || {
         m2.fetch_add(1, Ordering::Relaxed);
         false
     });
@@ -85,7 +85,7 @@ fn duties() {
     // here, no worker being idle).
     let m = Arc::new(AtomicU64::new(0));
     let blocked = Arc::new(AtomicU32::new(0));
-    let d = D::register_duty(None, DutyPlace::Anywhere, Counted { polls: Arc::clone(&m), blocked: Arc::clone(&blocked) });
+    let d = D::register_duty(None, Counted { polls: Arc::clone(&m), blocked: Arc::clone(&blocked) });
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(m.load(Ordering::Relaxed), 0, "polled with no one blocked");
     blocked.store(1, Ordering::Relaxed);
@@ -108,7 +108,7 @@ fn duties() {
     // deadline would sleep for good.)
     let m = Arc::new(AtomicU64::new(0));
     let m2 = Arc::clone(&m);
-    let d = ParkDualTaskSystem::on_demand(DutyPlace::Anywhere, move || {
+    let d = ParkDualTaskSystem::on_demand(move || {
         m2.fetch_add(1, Ordering::Relaxed);
         false
     });
@@ -149,7 +149,7 @@ fn duties() {
     // one is over 1 ms late, as on a loaded machine, the keeper takes
     // over.)
     let blocked = Arc::new(AtomicU32::new(0));
-    let d = D::register_duty(None, DutyPlace::Anywhere, Counted { polls: Arc::new(AtomicU64::new(0)), blocked: Arc::clone(&blocked) });
+    let d = D::register_duty(None, Counted { polls: Arc::new(AtomicU64::new(0)), blocked: Arc::clone(&blocked) });
     ParkDualTaskSystem::builder().workers(2).run(move || {
         blocked.store(1, Ordering::Relaxed);
         ParkDualTaskSystem::block_on(ParkDualTaskSystem::sleep(Duration::from_millis(50)));

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use cmpth::{BlockOnSystem, DutyClock, DutyHandleLike, DutyPlace, DutyService, DutySystem, ParkDualTaskSystem, StackfulSyncSystem, WaitingDutySystem};
+use cmpth::{BlockOnSystem, DutyClock, DutyHandleLike, DutyService, DutySystem, ParkDualTaskSystem, StackfulSyncSystem, WaitingDutySystem};
 use cmpth::traits::StackfulMutex;
 
 type Sys = ParkDualTaskSystem;
@@ -17,7 +17,7 @@ fn waiting_duty_suspends() {
     // A plain duty, every 100 us.
     let polls = Arc::new(AtomicU64::new(0));
     let p2 = Arc::clone(&polls);
-    let plain = D::register(Some(<D as DutyService>::Clock::now()), DutyPlace::Anywhere, move |now| {
+    let plain = D::register(Some(<D as DutyService>::Clock::now()), move |now| {
         p2.fetch_add(1, Ordering::Relaxed);
         Some(now + Duration::from_micros(100))
     });
