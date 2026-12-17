@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::traits::component::duty::{DutyPlace, DutyService, PeriodicDuty, PeriodicToucher};
+use crate::traits::component::duty::{DutyService, PeriodicDuty, PeriodicToucher};
 
 /// A system's duty service: where code running on the system registers
 /// its duties, and which duties the system's idle workers run.
@@ -9,14 +9,14 @@ pub trait DutySystem: 'static {
 
     /// [`DutyService::duty`] of [`Self::Duties`].
     #[inline]
-    fn duty(period: Duration, max_period: Duration, place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> DutyOf<Self> {
-        Self::Duties::duty(period, max_period, place, poll)
+    fn duty(period: Duration, max_period: Duration, poll: impl Fn() -> bool + Send + Sync + 'static) -> DutyOf<Self> {
+        Self::Duties::duty(period, max_period, poll)
     }
 
     /// [`DutyService::on_demand`] of [`Self::Duties`].
     #[inline]
-    fn on_demand(place: DutyPlace, poll: impl Fn() -> bool + Send + Sync + 'static) -> DutyOf<Self> {
-        Self::Duties::on_demand(place, poll)
+    fn on_demand(poll: impl Fn() -> bool + Send + Sync + 'static) -> DutyOf<Self> {
+        Self::Duties::on_demand(poll)
     }
 
     /// [`DutyService::sleep`] of [`Self::Duties`]; on a stackful task,
@@ -35,6 +35,16 @@ pub trait DutySystem: 'static {
 /// which has no tasks, the run blocks the service's thread instead.
 pub trait WaitingDutySystem: DutySystem {
     fn register_waiting(first: Option<DutyTimeOf<Self>>, poll: impl FnMut(DutyTimeOf<Self>) -> Option<DutyTimeOf<Self>> + Send + 'static) -> DutyHandleOf<Self>;
+
+    /// [`DutySystem::duty`] whose `poll` may wait.
+    fn waiting_duty(period: Duration, max_period: Duration, poll: impl Fn() -> bool + Send + Sync + 'static) -> DutyOf<Self> {
+        PeriodicDuty::with_register(Some((period, max_period)), poll, |first, run| Self::register_waiting(first, run))
+    }
+
+    /// [`DutySystem::on_demand`] whose `poll` may wait.
+    fn waiting_on_demand(poll: impl Fn() -> bool + Send + Sync + 'static) -> DutyOf<Self> {
+        PeriodicDuty::with_register(None, poll, |first, run| Self::register_waiting(first, run))
+    }
 }
 
 impl<S: DutySystem + crate::traits::StackfulInitSystem> WaitingDutySystem for S {

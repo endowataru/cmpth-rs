@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use cmpth::{DutyClock, DutyHandleLike, DutyPlace, DutyRequesterLike, DutyService, GlobalDuties};
+use cmpth::{DutyClock, DutyHandleLike, DutyRequesterLike, DutyService, GlobalDuties};
 
 type D = GlobalDuties;
 type C = <D as DutyService>::Clock;
@@ -24,7 +24,7 @@ fn core() {
     let n = Arc::new(AtomicU64::new(0));
     let n2 = Arc::clone(&n);
     let now = C::now();
-    let h = D::register(Some(now + Duration::from_millis(1)), DutyPlace::Anywhere, move |t| {
+    let h = D::register(Some(now + Duration::from_millis(1)), move |t| {
         n2.fetch_add(1, Ordering::Relaxed);
         Some(t + Duration::from_millis(1))
     });
@@ -40,7 +40,7 @@ fn core() {
     // for a later time does not delay an earlier one.
     let m = Arc::new(AtomicU64::new(0));
     let m2 = Arc::clone(&m);
-    let h = D::register(None, DutyPlace::Anywhere, move |_| {
+    let h = D::register(None, move |_| {
         m2.fetch_add(1, Ordering::Relaxed);
         None
     });

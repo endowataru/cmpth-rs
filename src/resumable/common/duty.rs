@@ -21,11 +21,10 @@
 //! A duty that reports [`Duty::blocked`] is ready from its last run on
 //! while that is above 0.
 //!
-//! A duty registered [`DutyPlace::Keeper`] (transitional: a poll that may
-//! block) only runs on the keeper.  So does one registered with
-//! [`DutyService::register_waiting`], whose poll may wait for long: the
-//! keeper runs it outside the registry's lock, so the workers keep running
-//! the other duties meanwhile, as soon as it is ready.
+//! A duty registered with [`DutyService::register_waiting`], whose poll
+//! may wait, only runs on the keeper: outside the registry's lock, so the
+//! workers keep running the other duties meanwhile, as soon as it is
+//! ready.
 //!
 //! Busy workers never check, and neither does a worker between two tasks
 //! (fork-join code hits the idle loop between tasks): the scheduler's paths
@@ -53,7 +52,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use crate::traits::{Duty, DutyClock, DutyHandleLike, DutyPlace, DutyRequesterLike, DutyService, DutyStats, DutyWaitHint, TimeOf};
+use crate::traits::{Duty, DutyClock, DutyHandleLike, DutyRequesterLike, DutyService, DutyStats, DutyWaitHint, TimeOf};
 
 /// "Never" as a time.
 const NEVER: u64 = u64::MAX;
@@ -136,7 +135,6 @@ struct Inner {
     /// ... flagged here meanwhile (set under the lock), so that a drop
     /// waits for the run to end.
     running: AtomicBool,
-    place: DutyPlace,
     /// When it becomes runnable; `NEVER` if not planned.
     ready: AtomicU64,
     /// When its last poll ended.
@@ -328,7 +326,7 @@ impl DutyOptions {
 ///
 /// ```
 /// use std::time::Duration;
-/// use cmpth::{DutyOptions, DutyDomain, DutyPlace, DutyRegistry, DutyService, StdClock};
+/// use cmpth::{DutyOptions, DutyDomain, DutyRegistry, DutyService, StdClock};
 ///
 /// static MINE: DutyRegistry = DutyRegistry::new(DutyOptions::DEFAULT);
 ///
@@ -340,7 +338,7 @@ impl DutyOptions {
 ///     }
 /// }
 ///
-/// let d = MyDuties::duty(Duration::from_millis(1), Duration::from_millis(8), DutyPlace::Keeper, || false);
+/// let d = MyDuties::duty(Duration::from_millis(1), Duration::from_millis(8), || false);
 /// drop(d);
 /// ```
 pub struct DutyRegistry {
@@ -356,7 +354,7 @@ pub struct DutyRegistry {
     half_due: AtomicU64,
     /// When the keeper plans to wake up.
     planned: AtomicU64,
-    /// A parked worker keeps the [`DutyPlace::Anywhere`] duties' due times
+    /// A parked worker keeps the duties' due times (but the waiting ones')
     /// (see [`park_timeout`](Self::park_timeout)) ...
     timed: AtomicBool,
     /// ... and wakes up at this time.
@@ -403,12 +401,11 @@ impl DutyRegistry {
     pub fn register<C: RegistryClock>(
         &'static self,
         first: Option<C::Time>,
-        place: DutyPlace,
         mut poll: impl FnMut(C::Time) -> Option<C::Time> + Send + 'static,
     ) -> DutyHandle<C> {
         let first = first.map(C::to_ns);
         let w = FnWork(UnsafeCell::new(move |now| poll(C::from_ns(now)).map(C::to_ns)));
-        DutyHandle(self.register_ns(first, place, Box::new(w), false, false), PhantomData)
+        DutyHandle(self.register_ns(first, Box::new(w), false, false), PhantomData)
     }
 
     /// [`DutyService::register_waiting`] in this registry, on clock `C`.
@@ -419,16 +416,16 @@ impl DutyRegistry {
     ) -> DutyHandle<C> {
         let first = first.map(C::to_ns);
         let w = FnWork(UnsafeCell::new(move |now| poll(C::from_ns(now)).map(C::to_ns)));
-        DutyHandle(self.register_ns(first, DutyPlace::Keeper, Box::new(w), false, true), PhantomData)
+        DutyHandle(self.register_ns(first, Box::new(w), false, true), PhantomData)
     }
 
     /// [`DutyService::register_duty`] in this registry, on clock `C`.
-    pub fn register_duty<C: RegistryClock>(&'static self, first: Option<C::Time>, place: DutyPlace, duty: impl Duty<C::Time>) -> DutyHandle<C> {
+    pub fn register_duty<C: RegistryClock>(&'static self, first: Option<C::Time>, duty: impl Duty<C::Time>) -> DutyHandle<C> {
         let first = first.map(C::to_ns);
-        DutyHandle(self.register_ns(first, place, Box::new(DutyWork::<C, _>(duty, PhantomData)), true, false), PhantomData)
+        DutyHandle(self.register_ns(first, Box::new(DutyWork::<C, _>(duty, PhantomData)), true, false), PhantomData)
     }
 
-    fn register_ns(&'static self, first: Option<u64>, place: DutyPlace, work: Box<dyn Work>, pulls: bool, waits: bool) -> Arc<Inner> {
+    fn register_ns(&'static self, first: Option<u64>, work: Box<dyn Work>, pulls: bool, waits: bool) -> Arc<Inner> {
         let ready = first.unwrap_or(NEVER);
         let inner = Arc::new(Inner {
             home: self,
@@ -436,7 +433,6 @@ impl DutyRegistry {
             pulls,
             waits,
             running: AtomicBool::new(false),
-            place,
             ready: AtomicU64::new(ready),
             last: AtomicU64::new(0),
             hint: AtomicU32::new(0),
@@ -479,16 +475,12 @@ impl<D: DutyDomain> DutyService for D {
     type Handle = DutyHandle<D::Clock>;
     type Sleep = Sleep;
 
-    fn register(
-        first: Option<TimeOf<D>>,
-        place: DutyPlace,
-        poll: impl FnMut(TimeOf<D>) -> Option<TimeOf<D>> + Send + 'static,
-    ) -> DutyHandle<D::Clock> {
-        D::registry().register::<D::Clock>(first, place, poll)
+    fn register(first: Option<TimeOf<D>>, poll: impl FnMut(TimeOf<D>) -> Option<TimeOf<D>> + Send + 'static) -> DutyHandle<D::Clock> {
+        D::registry().register::<D::Clock>(first, poll)
     }
 
-    fn register_duty(first: Option<TimeOf<D>>, place: DutyPlace, duty: impl Duty<TimeOf<D>>) -> DutyHandle<D::Clock> {
-        D::registry().register_duty::<D::Clock>(first, place, duty)
+    fn register_duty(first: Option<TimeOf<D>>, duty: impl Duty<TimeOf<D>>) -> DutyHandle<D::Clock> {
+        D::registry().register_duty::<D::Clock>(first, duty)
     }
 
     fn register_waiting(first: Option<TimeOf<D>>, poll: impl FnMut(TimeOf<D>) -> Option<TimeOf<D>> + Send + 'static) -> DutyHandle<D::Clock> {
@@ -551,7 +543,7 @@ fn ns(d: Duration) -> u64 {
 /// `i` may be due earlier than planned: tell idle workers and the keeper.
 fn replan(i: &Inner) {
     let r = i.home;
-    if i.place == DutyPlace::Anywhere {
+    if !i.waits {
         r.half_due.fetch_min(i.half_due(), Ordering::Relaxed);
     }
     // A parked worker's deadline only moves when it wakes: the keeper
@@ -588,7 +580,7 @@ fn run(d: &Inner, by_keeper: bool) {
 
 impl DutyRegistry {
     fn update_half_due(&self, duties: &[Arc<Inner>]) {
-        let h = duties.iter().filter(|d| d.place == DutyPlace::Anywhere).map(|d| d.half_due()).min().unwrap_or(NEVER);
+        let h = duties.iter().filter(|d| !d.waits).map(|d| d.half_due()).min().unwrap_or(NEVER);
         self.half_due.store(h, Ordering::Relaxed);
     }
 
@@ -638,10 +630,7 @@ impl DutyRegistry {
                         due = d.due();
                     }
                     pulled |= d.pulled() != 0;
-                    match d.place {
-                        DutyPlace::Keeper => mine = mine.min(due),
-                        DutyPlace::Anywhere => any = any.min(due),
-                    }
+                    any = any.min(due);
                 }
                 self.update_half_due(&reg);
                 let until = self.timed_until.load(Ordering::Relaxed);
@@ -702,7 +691,7 @@ impl DutyRegistry {
         }
         let Ok(reg) = self.reg.try_lock() else { return };
         // The ready ones, most valuable first; seldom more than a few.
-        let mut ready: Vec<&Arc<Inner>> = reg.iter().filter(|d| d.place == DutyPlace::Anywhere && now >= d.half_due()).collect();
+        let mut ready: Vec<&Arc<Inner>> = reg.iter().filter(|d| !d.waits && now >= d.half_due()).collect();
         if ready.len() > 1 {
             ready.sort_by_key(|d| std::cmp::Reverse(d.value()));
         }
@@ -761,7 +750,7 @@ impl DutyRegistry {
             let until = self.timed_until.load(Ordering::Relaxed);
             return Some(Duration::from_nanos(until.saturating_sub(now_ns()).max(1000)));
         };
-        let next = reg.iter().filter(|d| d.place == DutyPlace::Anywhere).map(|d| d.due()).min().unwrap_or(NEVER);
+        let next = reg.iter().filter(|d| !d.waits).map(|d| d.due()).min().unwrap_or(NEVER);
         drop(reg);
         if next == NEVER {
             if *timed {
@@ -844,7 +833,7 @@ fn timers() -> &'static Timers {
     // Never dropped: the timers live as long as the process.
     // A sleeper is blocked on every timer.
     t.duty.get_or_init(|| {
-        let d = DutyRegistry::global().register_ns(None, DutyPlace::Anywhere, Box::new(FnWork(UnsafeCell::new(fire_timers))), false, false);
+        let d = DutyRegistry::global().register_ns(None, Box::new(FnWork(UnsafeCell::new(fire_timers))), false, false);
         d.hint.store(1, Ordering::Relaxed);
         d
     });

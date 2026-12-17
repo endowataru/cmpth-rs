@@ -55,7 +55,11 @@ without a deprecation cycle (see README "Status").
   registered with `WaitingDutySystem::register_waiting`: the keeper runs
   it outside the registry's lock, each run the root task of a one-worker
   pool of the system, so its waits suspend it and that worker runs the
-  other duties meanwhile (`OsSystem`: the run blocks the keeper).
+  other duties meanwhile (`OsSystem`: the run blocks the keeper).  `DutyPlace` is gone: a poll that may wait registers as a waiting duty
+  (`register_waiting`, `WaitingDutySystem::waiting_duty` /
+  `waiting_on_demand`, `PeriodicDuty::waiting`), every other one runs
+  anywhere; `register`, `register_duty`, `duty` and `on_demand` lose their
+  `place` argument, and `PostOptions::place` becomes `waits`.
 - **A task's `yield_now` runs the ready duties**, and a worker whose
   yields find no ordinary work acts as idle: it yields its base thread
   once such yields have gone on for 10 µs, and deferring a task there no longer wakes a
