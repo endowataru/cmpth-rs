@@ -21,73 +21,67 @@ without a deprecation cycle (see README "Status").
 
 ### Changed
 
-- **Waiting duties run as tasks of the pool; the keeper sits in it.**  A
-  run of a `SyncWaitingDuty` registered through
-  `WaitingDutySystem::register_sync_waiting` starts as a task of the pool
-  whose worker found it ready (`StackfulInitSystem::start_duty_task`): it
-  goes to the pool's duty queue, which every worker takes from where it
-  takes from the external queue, and goes back there whenever woken, so
-  any worker resumes it and several runs wait at once.  A pool whose
-  workers serve duties has one more worker slot, the keeper's seat: the
-  keeper works there while the pool lives, running the duties and, after
-  `keeper_cost`, the pool's duty tasks, never an ordinary task; it never
-  steals, and the tasks it wakes go to queues.  It sits in one pool at a
-  time, the earliest offered.  A pool shuts down only once its duty tasks
-  ended.  A thread that works for no pool still runs the run on a
-  one-worker pool of its own.  `DutyService::register_sync_waiting_in`
-  takes the `DutyTaskHost` that gives runs their stacks.
-- **Three kinds of duty.**  Every duty implements `DutyBase` (`type Time`,
-  `num_blocked()`, `HAS_NUM_BLOCKED`) and one of `Duty` (a `run` that
-  never waits), `SyncWaitingDuty` (a `run` that may wait like a task; on a
-  system, `WaitingDutySystem::register_sync_waiting` gives it a stack of
-  its own) or `AsyncWaitingDuty` (a `run` that is a future, whose segments
-  any runner runs once its waker fires).  `DutyService::register` takes a
-  `Duty`, `register_sync_waiting` and `register_async_waiting` the others;
-  `duty_fn` makes a closure a duty.  `Duty::blocked` is
-  `DutyBase::num_blocked`, `DutyWaitHint::blocked_hint` is
-  `set_num_blocked_hint`, and `register_duty` / `register_waiting` are
-  gone.  `PeriodicRun` is a struct implementing `Duty` and
-  `SyncWaitingDuty`.
+- **Duties are three traits, and the scheduler decides who runs them
+  when.**
+  - Every duty implements `DutyBase` (`type Time`, `num_blocked()`,
+    `HAS_NUM_BLOCKED`) and one of:
+    - `Duty`: a `run` that never waits;
+    - `SyncWaitingDuty`: a `run` that may wait like a task;
+    - `AsyncWaitingDuty`: a `run` that is a future, each of whose polls
+      any runner runs once its waker fired.
 
-- **Duties name their next run, and run by cost.**  The core of
-  `DutyService` is now `register(first, place, poll)`: `poll(now)` does its
-  step and returns when it next becomes worth running, or `None` until
-  requested; `DutyHandleLike::request` / `DutyRequesterLike::request` only
-  bring a run forward, so requests from several threads never cancel each
-  other.  Times are on the service's own clock (`DutyService::Clock:
-  DutyClock`; `DutyDomain::Clock: RegistryClock`, `StdClock` for the
-  provided domains) and are hints, not deadlines.  A ready poll runs at
-  once on a worker that loses nothing by it (an idle worker, or a task's
-  `yield_now`), most valuable first: parties blocked on it (`Duty::blocked`
-  and `DutyWaitHint::blocked_hint`) per nanosecond of its measured cost.
-  The keeper runs it once the blocked parties' lost time exceeds its cost
-  plus `DutyOptions::keeper_cost` (default 20 us), or after
-  `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.  A duty
-  that knows who waits for it is a `Duty` (`DutyService::register_duty`):
-  `blocked()` reports the parties blocked on it now, read when the
-  scheduler decides; while above 0 the duty is ready from its last run on,
-  and the keeper stays awake (yielding its CPU) instead of sleeping on a
-  timer coarser than the delays.  Periods with backoff, deadlines and
-  touches are `PeriodicDuty`, built on the core (`DutyService::duty`,
-  `on_demand`, `DutyLike`); an obligation counts one blocked party once
-  due (`blocked_hint`), and a
-  touch no longer keeps the keeper asleep (the run due before it skips
-  `poll`).  `DutyService::Duty` is replaced by `DutyOf<S>` =
-  `PeriodicDuty<S::Duties>`; `DutyRegistry::duty`/`on_demand` by
-  `DutyRegistry::register`.  Waiters are gone (`DutyLike::waiter`,
-  `set_wait_period`, `DutyWaitHint::waiter_came`/`waiter_left`,
-  `DutyWaiterOf`): a resource that tasks wait on reports them through
-  `Duty::blocked`.  `on_demand` no longer takes a wait period.  The
-  registry's handle type is renamed `DutyHandle` (`Duty` is the trait).
-  A duty whose poll waits (transport operations, locks, `sleep`) is
-  registered with `WaitingDutySystem::register_waiting`: the keeper runs
-  it outside the registry's lock, each run the root task of a one-worker
-  pool of the system, so its waits suspend it and that worker runs the
-  other duties meanwhile (`OsSystem`: the run blocks the keeper).  `DutyPlace` is gone: a poll that may wait registers as a waiting duty
-  (`register_waiting`, `WaitingDutySystem::waiting_duty` /
-  `waiting_on_demand`, `PeriodicDuty::waiting`), every other one runs
-  anywhere; `register`, `register_duty`, `duty` and `on_demand` lose their
-  `place` argument, and `PostOptions::place` becomes `waits`.
+    `run(now)` does one step and returns when the duty next becomes worth
+    running, or `None` until requested.  `duty_fn` makes a closure a
+    `Duty` and a `SyncWaitingDuty`.
+  - `DutyService::register`, `register_sync_waiting` and
+    `register_async_waiting` return a handle (`DutyHandleLike`).  Its
+    `request` and its requesters' (`DutyRequesterLike`) only bring a run
+    forward, so requests from several threads never cancel each other.
+    Times are on the service's own clock (`DutyService::Clock:
+    DutyClock`; `DutyDomain::Clock: RegistryClock`, `StdClock` for the
+    provided domains) and are hints, not deadlines.
+  - A ready duty runs at once on a worker that loses nothing by it (an
+    idle worker, or a task's `yield_now`), most valuable first: the
+    parties blocked on it (`num_blocked`, `DutyWaitHint::
+    set_num_blocked_hint`) per nanosecond of its measured cost.  The
+    keeper runs it once the blocked parties' lost time exceeds its cost
+    plus `DutyOptions::keeper_cost` (default 20 us), or after
+    `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.  While a
+    duty reports blocked parties, the keeper stays awake (yielding its
+    CPU) instead of sleeping on a timer coarser than the delays.
+  - Waiting duties run as tasks of the pool, and the keeper sits in it.
+    A run of a `SyncWaitingDuty` registered through
+    `WaitingDutySystem::register_sync_waiting` starts as a task of the
+    pool whose worker found it ready
+    (`StackfulInitSystem::start_duty_task`).  It goes to the pool's duty
+    queue, which every worker takes from where it takes from the external
+    queue, and goes back there whenever woken, so any worker resumes it
+    and several runs wait at once.  A pool whose workers serve duties has
+    one more worker slot, the keeper's seat.  The keeper works there while
+    the pool lives, running the duties and, after `keeper_cost`, the
+    pool's duty tasks, but never an ordinary task.  It never steals, and
+    the tasks it wakes go to queues.  It sits in one pool at a time, the
+    earliest offered.  A pool shuts down only once its duty tasks ended.
+    A thread that works for no pool runs the run on a one-worker pool of
+    its own (`OsSystem`: the run blocks the keeper).
+    `DutyService::register_sync_waiting_in` takes the `DutyTaskHost` that
+    gives runs their stacks.
+  - Periods with backoff, deadlines and touches are `PeriodicDuty`, built
+    on these (`DutyService::duty` / `on_demand`,
+    `WaitingDutySystem::waiting_duty` / `waiting_on_demand`, `DutyLike`).
+    An obligation counts as one blocked party once due, and a touch no
+    longer keeps the keeper asleep.
+  - Removed:
+    - `DutyPlace`, and the `place` arguments: a poll that may wait is a
+      waiting duty.  `PostOptions::place` becomes `waits`.
+    - Waiters (`DutyLike::waiter`, `set_wait_period`,
+      `DutyToucherLike::waiter`, `DutyWaiterOf`): a resource that tasks
+      wait on reports them through `num_blocked`.
+    - `on_demand`'s wait period.
+    - `DutyService::Duty`, replaced by `DutyOf<S>` =
+      `PeriodicDuty<S::Duties>`.
+    - `DutyRegistry::duty` / `on_demand`, replaced by
+      `DutyRegistry::register`.
 - **A task's `yield_now` runs the ready duties**, and a worker whose
   yields find no ordinary work acts as idle: it yields its base thread
   once such yields have gone on for 10 µs, and deferring a task there no longer wakes a
