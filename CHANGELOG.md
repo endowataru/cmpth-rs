@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 but this crate is **experimental**: the API may change between releases
 without a deprecation cycle (see README "Status").
 
+## [Unreleased]
+
+### Fixed
+
+- **`init()` leaked its pool.**  Dropping the guard never freed the
+  scheduler (workers, task pools and their stacks): the scheduler loop's
+  abandoned frame kept two references to it.
+
 ## [0.5.0] - 2026-11-15
 
 A system is now composed from more axes, each a trait with a default:
