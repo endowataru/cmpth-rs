@@ -6,6 +6,115 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 but this crate is **experimental**: the API may change between releases
 without a deprecation cycle (see README "Status").
 
+## [Unreleased]
+
+### Added
+
+- **`YieldIdle`**, an idle policy that yields the base thread after every
+  empty round (`SpinIdle` yields every 64) and never sleeps, for processes
+  with more busy OS threads than CPUs; `YieldDualTaskSystem` is
+  `DefaultDualTaskSystem` with it.
+- **`IdlePolicy::YIELDS_BASE`** (default `false`): a task's `yield_now`
+  also yields the base thread after the worker's other ready tasks ran.
+  `YieldIdle` sets it, so on `YieldDualTaskSystem` a task polling for
+  another OS thread of the process (a progress thread) gives it the CPU.
+
+### Changed
+
+- **Duties are three traits, and the scheduler decides who runs them
+  when.**
+  - Every duty implements `DutyBase` (`type Time`, `num_blocked()`,
+    `HAS_NUM_BLOCKED`) and one of:
+    - `Duty`: a `run` that never waits;
+    - `SyncWaitingDuty`: a `run` that may wait like a task;
+    - `AsyncWaitingDuty`: a `run` that is a future, each of whose polls
+      any runner runs once its waker fired.
+
+    `run(now)` does one step and returns when the duty next becomes worth
+    running, or `None` until requested.  `duty_fn` makes a closure a
+    `Duty` and a `SyncWaitingDuty`.
+  - `DutyService::register`, `register_sync_waiting` and
+    `register_async_waiting` return a handle (`DutyHandleLike`).  Its
+    `request` and its requesters' (`DutyRequesterLike`) only bring a run
+    forward, so requests from several threads never cancel each other.
+    Times are on the service's own clock (`DutyService::Clock:
+    DutyClock`; `DutyDomain::Clock: RegistryClock`, `StdClock` for the
+    provided domains) and are hints, not deadlines.
+  - A ready duty runs at once on a worker that loses nothing by it (an
+    idle worker, or a task's `yield_now`), most valuable first: the
+    parties blocked on it (`num_blocked`, `DutyWaitHint::
+    set_num_blocked_hint`) per nanosecond of its measured cost.  The
+    keeper runs it once the blocked parties' lost time exceeds its cost
+    plus `DutyOptions::keeper_cost` (default 20 us), or after
+    `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.  While a
+    duty reports blocked parties, the keeper stays awake (yielding its
+    CPU) instead of sleeping on a timer coarser than the delays.
+  - Waiting duties run as tasks of the pool, and the keeper sits in it.
+    A run of a `SyncWaitingDuty` registered through
+    `WaitingDutySystem::register_sync_waiting` starts as a task of the
+    pool whose worker found it ready
+    (`StackfulInitSystem::start_duty_task`).  It goes to the pool's duty
+    queue, which every worker takes from where it takes from the external
+    queue, and goes back there whenever woken, so any worker resumes it
+    and several runs wait at once.  A pool whose workers serve duties has
+    one more worker slot, the keeper's seat.  The keeper works there while
+    the pool lives, running the duties and, after `keeper_cost`, the
+    pool's duty tasks, but never an ordinary task.  It never steals, and
+    the tasks it wakes go to queues.  It sits in one pool at a time, the
+    earliest offered.  A pool shuts down only once its duty tasks ended.
+    A thread that works for no pool runs the run on a one-worker pool of
+    its own (`OsSystem`: the run blocks the keeper).
+    `DutyService::register_sync_waiting_in` takes the `DutyTaskHost` that
+    gives runs their stacks.
+  - Periods with backoff, deadlines and touches are `PeriodicDuty`, built
+    on these (`DutyService::duty` / `on_demand`,
+    `WaitingDutySystem::waiting_duty` / `waiting_on_demand`, `DutyLike`).
+    An obligation counts as one blocked party once due, and a touch no
+    longer keeps the keeper asleep.
+  - Removed:
+    - `DutyPlace`, and the `place` arguments: a poll that may wait is a
+      waiting duty.  `PostOptions::place` becomes `waits`.
+    - Waiters (`DutyLike::waiter`, `set_wait_period`,
+      `DutyToucherLike::waiter`, `DutyWaiterOf`): a resource that tasks
+      wait on reports them through `num_blocked`.
+    - `on_demand`'s wait period.
+    - `DutyService::Duty`, replaced by `DutyOf<S>` =
+      `PeriodicDuty<S::Duties>`.
+    - `DutyRegistry::duty` / `on_demand`, replaced by
+      `DutyRegistry::register`.
+- **A task's `yield_now` runs the ready duties**, and a worker whose
+  yields find no ordinary work acts as idle: it yields its base thread
+  once such yields have gone on for 10 µs, and deferring a task there no longer wakes a
+  sleeping worker (`WorkerRunQueue::has_ordinary`).
+- **`block_on` on a ULT yields when its future woke during its own poll**
+  (a future that yields by waking itself, or a completion racing the
+  poll): it polls again after the worker's other ready tasks and the ready
+  duties, as `yield_now` does.  It used to re-poll at once, so such a wait
+  was a spin no other task of the worker could interrupt.
+- **`StackfulBuilder::run` no longer needs `'static`.**  `f` runs on the
+  caller's own stack and finishes before `run` returns, so it may borrow
+  from the caller and return a borrow; `F` and `R` only need `Send`.
+
+### Fixed
+
+- **A task woken from another pool of the same system ran there.**  A
+  wake (`notify`, a waker, a lock's hand-off) from a worker pushed the
+  task onto that worker, or switched into it, even when the task belonged
+  to another live pool of the system (two `run`s on different threads):
+  it then finished in the wrong pool, whose teardown failed.  Such a task
+  now goes to its own pool's external queue.
+- **`init()` leaked its pool.**  Dropping the guard never freed the
+  scheduler (workers, task pools and their stacks): the scheduler loop's
+  abandoned frame kept two references to it.
+
+### Performance
+
+- **A pool brought up and torn down around a short batch is cheap.**  A
+  dropped pool keeps up to 64 free task descriptors with their stacks, and
+  its scheduler-loop stack, for the next pool of the same type; a
+  one-worker `init()` + drop with four tasks inside fell from about 20 µs
+  to under 1 µs (`bench/examples/init_cost.rs`).
+
 ## [0.5.0] - 2026-11-15
 
 A system is now composed from more axes, each a trait with a default:

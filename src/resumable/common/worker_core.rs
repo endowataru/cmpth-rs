@@ -73,6 +73,11 @@ pub struct WorkerCore<S: WorkerSystem> {
     dispatch: <S::Dispatch as DispatchPolicy>::State,
     hooks: HooksSlot<S::Hooks>,
     pool: Cell<*const PoolCore<S>>,
+    /// While yields find no ordinary work (the worker only runs deferred
+    /// tasks: waiters polling with `yield_now`, as good as idle), when it
+    /// last let its base thread's other threads run; 0 otherwise (see
+    /// [`after_yield`](Self::after_yield)).
+    os_yielded_at: Cell<u64>,
 }
 
 // SAFETY: `Cell` fields, `steal` and `dispatch` are only ever touched by the
@@ -90,6 +95,32 @@ impl<S: WorkerSystem> WorkerCore<S> {
             dispatch: Default::default(),
             hooks: HooksSlot::default(),
             pool: Cell::new(std::ptr::null()),
+            os_yielded_at: Cell::new(0),
+        }
+    }
+
+    /// After a task's `yield_now` resumed on this worker: run the ready
+    /// duties (a yield is a point where other work may go first), and if
+    /// the worker only has deferred tasks, let the base thread's other
+    /// threads run once every [`DEFER_OS_YIELD_NS`].  By time, not by
+    /// count: a waiter's turn (a test of what it waits for, a context
+    /// switch) is much longer than an idle loop's.
+    #[inline(never)]
+    pub(crate) fn after_yield(&self) {
+        if let Some(r) = <S::Duties as crate::resumable::common::duty::DutyDomain>::served() {
+            r.run_idle();
+        }
+        if self.deque.has_ordinary() {
+            self.os_yielded_at.set(0);
+            return;
+        }
+        let now = crate::resumable::common::duty::now_ns().max(1);
+        let last = self.os_yielded_at.get();
+        if last == 0 {
+            self.os_yielded_at.set(now);
+        } else if now.wrapping_sub(last) >= DEFER_OS_YIELD_NS {
+            <S::Base as crate::traits::SpawnableStackfulTaskSystem>::yield_now();
+            self.os_yielded_at.set(crate::resumable::common::duty::now_ns().max(1));
         }
     }
 
@@ -116,8 +147,14 @@ impl<S: WorkerSystem> LocalQueue<S> for WorkerCore<S> {
 
     #[inline]
     fn defer(&self, c: S::SuspendedToken) {
+        // With no ordinary work here the deferred task runs next on this
+        // worker anyway: waking a sleeping worker for it only makes the
+        // two take turns.
+        let others = self.deque.has_ordinary();
         self.deque.defer(c);
-        self.pool().idle.new_work();
+        if others {
+            self.pool().idle.new_work();
+        }
     }
 
     #[inline]
@@ -276,3 +313,10 @@ where
     }
     wk.hooks_slot().stop(&pool.hooks);
 }
+
+/// How long a worker with only deferred tasks keeps its base thread before
+/// letting the thread's other threads run.  Measured with waiters whose
+/// turn includes a test of a transport (4 processes on fewer CPUs, a
+/// progress thread among them): every turn, 10 us and 1 us of yielding
+/// alike, and well ahead of every 64th turn.
+pub(crate) const DEFER_OS_YIELD_NS: u64 = 10_000;

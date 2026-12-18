@@ -20,9 +20,8 @@ pub trait ScopedStackfulTaskSystem: TaskSystem {
     /// [`StackfulBuilder::init`](crate::traits::system::stackful::StackfulBuilder::init)
     /// call, possibly nested inside another `parallel_call`'s `a`/`b`.
     ///
-    /// `Fa`/`Fb` need `'static` here for the same reason
-    /// [`StackfulBuilder::run`](crate::traits::system::stackful::StackfulBuilder::run)
-    /// does: the standalone engine's own internal `parallel_call` free
+    /// `Fa`/`Fb` need `'static` here: the standalone engine's own internal
+    /// `parallel_call` free
     /// function doesn't need it (`a`/`b` are provably both finished before
     /// this returns, so borrowing the caller's own stack data is sound —
     /// see `scoped::sync_engine`'s `borrows_non_static_data` test), but a

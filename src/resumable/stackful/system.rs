@@ -232,6 +232,14 @@ where
     fn builder() -> Self::Builder {
         crate::resumable::stackful::init::StackfulBuilderImpl::new()
     }
+
+    fn start_duty_task(job: crate::traits::component::duty::DutyJob) -> Result<(), crate::traits::component::duty::DutyJob> {
+        crate::resumable::stackful::duty_seat::start_duty_task::<S>(job)
+    }
+
+    fn on_worker() -> bool {
+        <UltWorker<S> as crate::resumable::common::worker::WorkerOps<S>>::current().is_some()
+    }
 }
 
 /// Empty bundle: `SpawnableStackfulTaskSystem` is implemented directly (via `UltConfig`'s
@@ -451,7 +459,13 @@ where
         use crate::resumable::common::worker::WorkerOps;
         use crate::resumable::stackful::worker::StackfulWorker;
         match M::Worker::current() {
-            Some(wk) => { wk.yield_now(); }
+            Some(wk) => {
+                use crate::resumable::common::worker::LocalQueue;
+                wk.yield_now().after_yield();
+                if <<Self as crate::resumable::common::system::WorkerSystem>::Idle as crate::traits::component::idle::IdlePolicy>::YIELDS_BASE {
+                    <<M as UltConfig>::Base as SpawnableStackfulTaskSystem>::yield_now();
+                }
+            }
             None => <<M as UltConfig>::Base as SpawnableStackfulTaskSystem>::yield_now(),
         }
     }

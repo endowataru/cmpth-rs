@@ -140,7 +140,8 @@ where
         match self.desc {
             Some(desc) => {
                 let desc: &S::Desc = unsafe { desc.as_ref() };
-                S::Worker::current()
+                let mut woken = false;
+                let wk = S::Worker::current()
                     .expect("UltPoller::wait called from outside scheduler")
                     .cond_suspend_to_sched(|_wk, prev_opt| {
                         // wake() fired during poll(): decide_park cancels
@@ -148,8 +149,13 @@ where
                         // it commits to PARKED and we consume prev_opt.
                         if desc.decide_park() {
                             let _ = prev_opt.take().unwrap().into_raw();
+                        } else {
+                            woken = true;
                         }
                     });
+                if woken {
+                    yield_woken::<S>(wk);
+                }
             }
             None => S::Base::yield_now(),
         }
@@ -289,7 +295,8 @@ where
     fn wait(&self) {
         match &self.slot {
             Some(slot) => {
-                S::Worker::current()
+                let mut woken = false;
+                let wk = S::Worker::current()
                     .expect("ResumablePoller::wait called from outside scheduler")
                     .cond_suspend_to_sched(|_wk, prev| {
                         // Release: publishes both the context saved just
@@ -302,9 +309,14 @@ where
                         // it commits to PARKED and we consume prev.
                         if waker::decide_park(&slot.state) {
                             let _ = prev.take().expect("cond_suspend contract").into_raw();
+                        } else {
+                            // leave `prev` in place -> cancel, resume at once
+                            woken = true;
                         }
-                        // else: leave `prev` in place -> cancel, resume at once
                     });
+                if woken {
+                    yield_woken::<S>(wk);
+                }
             }
             None => S::Base::yield_now(),
         }
@@ -408,4 +420,19 @@ unsafe fn wake_shared<S: StackfulSchedulerSystem>(ptr: *const ()) where <S as Po
 
 unsafe fn wake_by_ref_shared<S: StackfulSchedulerSystem>(ptr: *const ()) where <S as PoolSystem>::Desc: StackfulTaskDesc + WakerTaskDesc {
     unsafe { try_wake::<S>(ptr as *const S::Desc) };
+}
+
+/// `block_on`'s future was woken during its own poll (a future that yields
+/// by waking itself, or a completion that raced the poll): poll again only
+/// after the worker's other ready tasks, and the ready duties, as a task's
+/// `yield_now` does.  Re-polling at once made such a wait a spin that no
+/// other task of the worker could interrupt.
+#[inline(never)]
+fn yield_woken<S: StackfulSchedulerSystem>(wk: &S::Worker)
+where
+    <S as PoolSystem>::Desc: StackfulTaskDesc,
+    S::Worker: StackfulWorker<S>,
+{
+    use crate::resumable::common::worker::LocalQueue;
+    wk.yield_now().after_yield();
 }

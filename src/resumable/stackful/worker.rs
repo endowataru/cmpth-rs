@@ -173,6 +173,9 @@ where
 
     #[inline(always)]
     fn steal(&self) -> Steal<Self::Item> {
+        if self.wk.duty_seat {
+            return Steal::Empty;
+        }
         match LocalQueue::try_steal(self.wk) {
             Steal::Success(c) => Steal::Success(c.into()),
             Steal::Empty => Steal::Empty,
@@ -182,7 +185,14 @@ where
 
     #[inline(always)]
     fn external(&self) -> Option<Self::Item> {
-        crate::resumable::common::external_queue::ExternalQueue::try_pop(self.wk.external_queue())
+        use crate::resumable::common::external_queue::ExternalQueue;
+        let sched = self.wk.shared();
+        if !self.wk.duty_seat {
+            if let Some(c) = ExternalQueue::try_pop(&sched.external_queue) {
+                return Some(c);
+            }
+        }
+        ExternalQueue::try_pop(&sched.duty.queue)
     }
 }
 

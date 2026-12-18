@@ -16,7 +16,7 @@
 //!   poll; a serve touches only listed slots, and nothing polls while
 //!   nothing is posted.
 //!
-//! Unprompted serves run as a [`Duty`].
+//! Unprompted serves run as a [`PeriodicDuty`].
 
 use std::cell::{RefCell, UnsafeCell};
 use std::pin::Pin;
@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::resumable::common::duty::{Duty, GlobalDuties};
-use crate::traits::{DutyLike, DutyService};
+use crate::resumable::common::duty::GlobalDuties;
+use crate::traits::{DutyLike, PeriodicDuty};
 use crate::traits::{PostConfig, PostOptions, PostConsumer, PostDelegator, Ticket};
 
 // ---------------------------------------------------------------------------
@@ -204,7 +204,7 @@ unsafe impl<T> Sync for SendPtr<T> {}
 pub struct SlotPostDelegator<C: PostConsumer> {
     producers: Producers,
     server: Server<C>,
-    duty: OnceLock<Duty>,
+    duty: OnceLock<PeriodicDuty<GlobalDuties>>,
 }
 
 // SAFETY: the consumer and the slots' server parts are touched only under
@@ -221,10 +221,12 @@ impl<C: PostConsumer> PostDelegator<C> for SlotPostDelegator<C> {
         let d = Box::pin(SlotPostDelegator { producers: Producers::new(), server: Server::new(consumer), duty: OnceLock::new() });
         let p = SendPtr(&*d as *const Self);
         // A post seen late still waits up to the backed-off period.
-        let duty = GlobalDuties::duty(opts.latency, opts.latency * SLOT_BACKOFF, opts.place, move || {
+        let serve = move || {
             let p = &p;
             unsafe { (*p.0).serve_now() }
-        });
+        };
+        let period = Some((opts.latency, opts.latency * SLOT_BACKOFF));
+        let duty = if opts.waits { PeriodicDuty::waiting(period, serve) } else { PeriodicDuty::new(period, serve) };
         let _ = d.duty.set(duty);
         d
     }
@@ -278,7 +280,7 @@ pub struct QueuePostDelegator<C: PostConsumer> {
     pending: AtomicPtr<Slot>,
     server: Server<C>,
     latency: std::time::Duration,
-    duty: OnceLock<Duty>,
+    duty: OnceLock<PeriodicDuty<GlobalDuties>>,
 }
 
 // SAFETY: as for `SlotPostDelegator`.
@@ -305,7 +307,7 @@ impl<C: PostConsumer> PostDelegator<C> for QueuePostDelegator<C> {
             duty: OnceLock::new(),
         });
         let p = SendPtr(&*d as *const Self);
-        let duty = GlobalDuties::on_demand(opts.latency, opts.place, move || {
+        let serve = move || {
             let p = &p;
             let d = unsafe { &*p.0 };
             let did = d.serve_now();
@@ -315,7 +317,8 @@ impl<C: PostConsumer> PostDelegator<C> for QueuePostDelegator<C> {
                 d.ask();
             }
             did
-        });
+        };
+        let duty = if opts.waits { PeriodicDuty::waiting(None, serve) } else { PeriodicDuty::new(None, serve) };
         let _ = d.duty.set(duty);
         d
     }
@@ -396,7 +399,6 @@ impl PostConfig for DefaultPostConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::DutyPlace;
     use crate::traits::{FavorPosting, FavorServing, PostDelegatorOf, PostingSystem};
     use std::sync::Arc;
     use std::time::Duration;
@@ -437,7 +439,7 @@ mod tests {
         let served: Arc<Vec<AtomicU64>> = Arc::new((0..N).map(|_| AtomicU64::new(0)).collect());
         let serves = Arc::new(AtomicU64::new(0));
         let c = Check::<F> { data: data.clone(), served: served.clone(), serves: serves.clone(), _f: Default::default() };
-        let opts = PostOptions { latency: Duration::from_micros(50), place: DutyPlace::Anywhere };
+        let opts = PostOptions { latency: Duration::from_micros(50), waits: false };
         let d: Pin<Box<PostDelegatorOf<Sys, Check<F>>>> = PostDelegator::start(c, opts);
         let d = &*d;
         std::thread::scope(|sc| {

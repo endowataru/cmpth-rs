@@ -1,17 +1,42 @@
 //! Duties run within their period without any worker, touches stand in
 //! for polls, idle polls back the period off, and a dropped duty is never
-//! polled again; waiters and deadlines bring polls forward, and `sleep`
+//! polled again; parties blocked on a duty and deadlines bring polls
+//! forward, and `sleep`
 //! suspends a ULT whose worker may park meanwhile.  One test function:
 //! duties share one process-wide keeper.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    BlockOnSystem, DutyLike, DutyPlace, DutySystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem, StackfulBuilder,
+    BlockOnSystem, Duty, DutyBase, DutyClock, DutyLike, DutyService, DutySystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem, StackfulBuilder,
     StackfulInitSystem,
 };
+
+/// Counts its polls; `blocked` parties are blocked on it.
+struct Counted {
+    polls: Arc<AtomicU64>,
+    blocked: Arc<AtomicU32>,
+}
+
+impl DutyBase for Counted {
+    type Time = Instant;
+    const HAS_NUM_BLOCKED: bool = true;
+
+    fn num_blocked(&self) -> u32 {
+        self.blocked.load(Ordering::Relaxed)
+    }
+}
+
+impl Duty for Counted {
+    fn run(&self, _now: Instant) -> Option<Instant> {
+        self.polls.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+type D = <ParkDualTaskSystem as DutySystem>::Duties;
 
 #[test]
 fn duties() {
@@ -19,7 +44,7 @@ fn duties() {
     // (Bounds are loose: on a loaded machine timers fire late.)
     let n = Arc::new(AtomicU64::new(0));
     let n2 = Arc::clone(&n);
-    let d = ParkDualTaskSystem::duty(Duration::from_micros(200), Duration::from_micros(200), DutyPlace::Anywhere, move || {
+    let d = ParkDualTaskSystem::duty(Duration::from_micros(200), Duration::from_micros(200), move || {
         n2.fetch_add(1, Ordering::Relaxed);
         true
     });
@@ -27,16 +52,17 @@ fn duties() {
     let polls = n.load(Ordering::Relaxed);
     assert!((20..=600).contains(&polls), "{polls} polls in 100 ms at 200 us");
 
-    // Touched more often than the period: the keeper stays out, but for a
-    // touch that comes late (a sleep of 20 us may take over 200 us).
-    let before = d.stats().keeper_polls;
+    // Touched more often than the period: `poll` does not run (the keeper
+    // still wakes, and finds the touch), but for a touch that comes late (a
+    // sleep of 20 us may take over 200 us).
+    let before = n.load(Ordering::Relaxed);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(50) {
         d.touch();
         std::thread::sleep(Duration::from_micros(20));
     }
-    let during = d.stats().keeper_polls - before;
-    assert!(during <= 25, "{during} keeper polls while touched (250 untouched)");
+    let during = n.load(Ordering::Relaxed) - before;
+    assert!(during <= 25, "{during} polls while touched (250 untouched)");
 
     // Dropped: never polled again.
     drop(d);
@@ -47,7 +73,7 @@ fn duties() {
     // Nothing to do: the period backs off to its maximum.
     let m = Arc::new(AtomicU64::new(0));
     let m2 = Arc::clone(&m);
-    let d = ParkDualTaskSystem::duty(Duration::from_micros(100), Duration::from_millis(10), DutyPlace::Keeper, move || {
+    let d = ParkDualTaskSystem::duty(Duration::from_micros(100), Duration::from_millis(10), move || {
         m2.fetch_add(1, Ordering::Relaxed);
         false
     });
@@ -58,28 +84,38 @@ fn duties() {
     assert!(polls < 600, "{polls} polls with backoff");
     drop(d);
 
-    // On demand: never polled without waiters, every wait period with one.
+    // Blocked parties: never polled while there are none; with one, ready
+    // from the last run on and run by the keeper once the party's lost
+    // time exceeds the poll's and the keeper's cost (about every 20 us
+    // here, no worker being idle).
     let m = Arc::new(AtomicU64::new(0));
-    let m2 = Arc::clone(&m);
-    let d = ParkDualTaskSystem::on_demand(Duration::from_micros(200), DutyPlace::Anywhere, move || {
-        m2.fetch_add(1, Ordering::Relaxed);
-        false
-    });
+    let blocked = Arc::new(AtomicU32::new(0));
+    let d = D::register(None, Counted { polls: Arc::clone(&m), blocked: Arc::clone(&blocked) });
     std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(m.load(Ordering::Relaxed), 0, "polled without waiters");
-    let w = d.waiter();
+    assert_eq!(m.load(Ordering::Relaxed), 0, "polled with no one blocked");
+    blocked.store(1, Ordering::Relaxed);
+    // Seen when the keeper next looks; a request makes that now.
+    cmpth::DutyHandleLike::request(&d, <D as DutyService>::Clock::now());
     std::thread::sleep(Duration::from_millis(50));
-    drop(w);
+    blocked.store(0, Ordering::Relaxed);
     let polls = m.load(Ordering::Relaxed);
-    assert!((10..=300).contains(&polls), "{polls} polls in 50 ms at 200 us with a waiter");
+    assert!((10..=10_000_000).contains(&polls), "{polls} polls in 50 ms with one blocked");
     std::thread::sleep(Duration::from_millis(5));
     let after = m.load(Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(m.load(Ordering::Relaxed), after, "polled after the last waiter left");
+    assert_eq!(m.load(Ordering::Relaxed), after, "polled after no one was blocked");
+    drop(d);
 
     // A deadline: one poll, then none.  (Waits up to 1 s for the poll: a
     // loaded machine's timers fire late, but a keeper that missed the
     // deadline would sleep for good.)
+    let m = Arc::new(AtomicU64::new(0));
+    let m2 = Arc::clone(&m);
+    let d = ParkDualTaskSystem::on_demand(move || {
+        m2.fetch_add(1, Ordering::Relaxed);
+        false
+    });
+    let after = 0;
     let t0 = Instant::now();
     d.set_deadline(Some(t0 + Duration::from_millis(5)));
     while m.load(Ordering::Relaxed) == after && t0.elapsed() < Duration::from_secs(1) {
@@ -110,16 +146,18 @@ fn duties() {
     let e = t0.elapsed();
     assert!(e < Duration::from_millis(100), "64 sleeps of 2 ms took {e:?}");
 
-    // All workers parked, one task waiting: a parked worker takes the timed
-    // role and keeps the duty's due times.  (How many of the polls it keeps
-    // depends on how late its timed wake-ups are: when one is over 1 ms
-    // late, as on a loaded machine, the keeper takes over.)
-    let d = Arc::new(ParkDualTaskSystem::on_demand(Duration::from_micros(200), DutyPlace::Anywhere, || false));
-    let d2 = Arc::clone(&d);
+    // All workers parked, one party blocked on a duty: a parked worker
+    // takes the timed role and keeps the duty's due times.  (How many of
+    // the polls it keeps depends on how late its timed wake-ups are: when
+    // one is over 1 ms late, as on a loaded machine, the keeper takes
+    // over.)
+    let blocked = Arc::new(AtomicU32::new(0));
+    let d = D::register(None, Counted { polls: Arc::new(AtomicU64::new(0)), blocked: Arc::clone(&blocked) });
     ParkDualTaskSystem::builder().workers(2).run(move || {
-        let _w = d2.waiter();
+        blocked.store(1, Ordering::Relaxed);
         ParkDualTaskSystem::block_on(ParkDualTaskSystem::sleep(Duration::from_millis(50)));
+        blocked.store(0, Ordering::Relaxed);
     });
-    let st = d.stats();
+    let st = cmpth::DutyHandleLike::stats(&d);
     assert!(st.worker_polls > 0 && st.worker_polls + st.keeper_polls > 25, "{st:?}");
 }

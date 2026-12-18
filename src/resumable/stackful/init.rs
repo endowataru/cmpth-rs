@@ -75,14 +75,16 @@ use crate::traits::system::stackful::{StackfulBuilder, StackfulInitSystem};
 use crate::resumable::common::desc::{HasExternalQueue, RunningTaskToken, SuspendedTaskToken, TaskDescAlloc};
 use crate::resumable::common::external_queue::ExternalQueue;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
+use crate::resumable::common::stack::StackAlloc;
 use crate::resumable::common::scheduler::{recursion_pool_threshold, worker_idle_loop, worker_loop, Scheduler};
 use crate::resumable::common::worker_core::PoolCore;
 use crate::resumable::common::system::WorkerSystem;
-use crate::resumable::common::stack::{StackAlloc as _, StackMem, UltStackMemory as _};
+use crate::resumable::common::stack::{StackMem, UltStackMemory as _};
 use crate::resumable::common::thread::{align_down, JoinHandle};
 use crate::resumable::common::worker::{LocalQueue, UltWorker, WorkerOps};
 use crate::resumable::stackful::desc::{HasCtx, StackfulTaskDesc};
 use crate::resumable::stackful::system::StackfulSchedulerSystem;
+use crate::resumable::stackful::duty_seat::Seat;
 use crate::resumable::stackful::worker::{ContextSwitcher, StackfulWorker};
 
 // ---------------------------------------------------------------------------
@@ -144,12 +146,46 @@ where
     /// `Arc<Scheduler<S>>` with no cycle: by the time the scheduler itself
     /// could be dropped, this handle is already gone.
     service_handle: Option<JoinHandle<S, ()>>,
+    /// The keeper's seat, if the pool offered one (see
+    /// [`duty_seat`](crate::resumable::stackful::duty_seat)).
+    seat: Option<(Arc<Seat<S>>, &'static crate::resumable::common::duty::DutyRegistry)>,
+}
+
+/// Scheduler-loop stacks of torn-down pools, at most one per stack
+/// allocator and size: a pool brought up and down around a short batch
+/// would otherwise `mmap` and `munmap` one per `init` (most of its cost).
+static SCHED_STACKS: std::sync::Mutex<Vec<(std::any::TypeId, usize, Box<dyn std::any::Any + Send>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn take_sched_stack<S: StackfulSchedulerSystem>(
+    stack_size: usize,
+) -> <S::StackAlloc as StackAlloc>::Mem {
+    let id = std::any::TypeId::of::<S::StackAlloc>();
+    if let Ok(mut v) = SCHED_STACKS.lock()
+        && let Some(i) = v.iter().position(|(t, n, _)| *t == id && *n == stack_size)
+        && let Ok(m) = v.swap_remove(i).2.downcast::<<S::StackAlloc as StackAlloc>::Mem>()
+    {
+        return *m;
+    }
+    S::StackAlloc::alloc_stack(stack_size)
+}
+
+fn keep_sched_stack<S: StackfulSchedulerSystem>(
+    stack_size: usize,
+    m: <S::StackAlloc as StackAlloc>::Mem,
+) {
+    let id = std::any::TypeId::of::<S::StackAlloc>();
+    if let Ok(mut v) = SCHED_STACKS.lock()
+        && !v.iter().any(|(t, n, _)| *t == id && *n == stack_size)
+    {
+        v.push((id, stack_size, Box::new(m)));
+    }
 }
 
 /// Standalone init: bring up `num_workers` workers, then return with the
 /// calling OS thread's own continuation already running as an ordinary,
 /// stealable task on worker 0's deque. See the module doc comment.
-pub fn init<S>(num_workers: usize, stack_size: usize) -> StackfulInit<S>
+pub fn init<S>(num_workers: usize, stack_size: usize, duty_tasks: bool) -> StackfulInit<S>
 where
     S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
     S::Desc: StackfulTaskDesc,
@@ -164,20 +200,35 @@ where
     // worker OS thread starts — see `TlsSlot::warm_up`.
     S::worker_tls().warm_up();
 
-    let workers: Box<[UltWorker<S>]> = (0..num_workers).map(UltWorker::new).collect();
-    let pool = PoolCore::new(workers.iter().map(|w| &w.core));
+    // Duty tasks, and a last slot for the keeper's seat, if the workers
+    // serve duties and the external queue is one they take from.
+    let served = <S::Duties as crate::resumable::common::duty::DutyDomain>::served()
+        .filter(|_| duty_tasks && !<S::ExternalQueue as ExternalQueue<S>>::NEEDS_SERVICE);
+    let workers: Box<[UltWorker<S>]> = (0..num_workers)
+        .map(UltWorker::new)
+        .chain(served.map(|_| UltWorker::new_duty_seat(num_workers)))
+        .collect();
+    let workers_len = workers.len();
+    let pool = PoolCore::new(workers[..num_workers].iter().map(|w| &w.core));
     let shared = Arc::new(Scheduler {
         workers,
         pool,
         external_queue: S::ExternalQueue::default(),
         stack_size,
-        task_pool: S::Pool::new_pool(num_workers, stack_size),
+        task_pool: S::Pool::new_pool(workers_len, stack_size),
         async_task_pool: S::AsyncPool::new_pool(num_workers, S::ASYNC_POOL_SIZE),
         recursion_pool: S::RecursionPool::new(num_workers, recursion_pool_threshold::<S>()),
+        duty: Default::default(),
     });
     for w in shared.workers.iter() {
         w.bind_scheduler(Arc::as_ptr(&shared));
     }
+    let seat = served.and_then(|reg| {
+        shared.duty.open.store(true, std::sync::atomic::Ordering::Release);
+        let seat = Arc::new(Seat::new(Arc::clone(&shared)));
+        reg.offer_seat(Arc::clone(&seat) as Arc<dyn crate::resumable::common::duty::KeeperSeat>);
+        Some((seat, reg))
+    });
 
     // Build the calling native stack's own pseudo-descriptor — see
     // `InitState::caller_desc`'s doc comment for why this can't just be
@@ -225,7 +276,7 @@ where
     // `root_desc()`) never owns real stack storage of its own. Freed by
     // `Drop`ping it from the `exit_to_cont` callback below, once the loop
     // has switched off of it for good.
-    let sched_stack = S::StackAlloc::alloc_stack(stack_size);
+    let sched_stack = take_sched_stack::<S>(stack_size);
     let exec_top = align_down(sched_stack.stack_top() as usize, 16) as *mut u8;
     let root_desc_ptr = wk0.root_desc() as *const S::Desc as *mut S::Desc;
 
@@ -266,13 +317,22 @@ where
         let dest = state2.dest_cont.take()
             .expect("cmpth: scheduler loop finished before the initializer's Drop populated dest_cont");
 
+        // This frame never returns (the switch below abandons its stack),
+        // so nothing it owns is ever dropped unless it is dropped here: the
+        // two `Arc`s would keep the whole scheduler (workers, task pools,
+        // their stacks) alive forever, leaking it on every init/drop.
+        // `StackfulInit` still holds its own references, so neither is the
+        // last one and `wk` stays valid.
+        drop(shared3);
+        drop(state2);
+
         // Abandon the loop's own context and switch into the parked
         // teardown continuation — mirrors C++ `on_fork_root`'s
         // `exit_to_cont`/`on_root_exit`: free the loop's own (now
         // permanently abandoned) stack on the *destination* stack, since
         // nothing needs the old one anymore.
         wk.exit_to_cont(dest, move |_wk| {
-            drop(sched_stack);
+            keep_sched_stack::<S>(stack_size, sched_stack);
         });
     };
     // SAFETY: `root_desc_ptr` points at `wk0.root_desc()`, embedded by
@@ -309,7 +369,7 @@ where
         None
     };
 
-    StackfulInit { shared, state, service_handle }
+    StackfulInit { shared, state, service_handle, seat }
 }
 
 impl<S> Drop for StackfulInit<S>
@@ -345,6 +405,13 @@ where
         // closure (and its `Arc`) is already gone, so there is no cycle to
         // worry about. A panic inside `run_service` propagates from here
         // the same way any other spawned task's panic would.
+        // Duty tasks first (they may need the service), then the keeper
+        // leaves its seat.
+        crate::resumable::stackful::duty_seat::close_duty_tasks(&self.shared);
+        if let Some((seat, reg)) = self.seat.take() {
+            seat.close(reg);
+        }
+
         self.shared.external_queue.stop_service();
         if let Some(h) = self.service_handle.take() {
             JoinHandleLike::join(h);
@@ -384,12 +451,13 @@ where
 pub struct StackfulBuilderImpl<S> {
     num_workers: Option<usize>,
     stack_size: Option<usize>,
+    duty_tasks: bool,
     _marker: PhantomData<fn() -> S>,
 }
 
 impl<S> StackfulBuilderImpl<S> {
     pub(crate) fn new() -> Self {
-        StackfulBuilderImpl { num_workers: None, stack_size: None, _marker: PhantomData }
+        StackfulBuilderImpl { num_workers: None, stack_size: None, duty_tasks: true, _marker: PhantomData }
     }
 }
 
@@ -408,10 +476,16 @@ where
         self
     }
 
+    fn duty_tasks(mut self, on: bool) -> Self {
+        self.duty_tasks = on;
+        self
+    }
+
     fn init(self) -> S::Init {
         init::<S>(
             self.num_workers.unwrap_or_else(crate::os::available_parallelism),
             self.stack_size.unwrap_or(S::STACK_SIZE),
+            self.duty_tasks,
         )
     }
 }

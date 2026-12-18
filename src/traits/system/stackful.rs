@@ -60,6 +60,21 @@ pub trait StackfulInitSystem: TaskSystem {
 
     /// Start building a configuration for this system.
     fn builder() -> Self::Builder;
+
+    /// Start `job` as a task of the pool the calling thread works for,
+    /// set apart for duties: woken, it goes to the pool's duty queue,
+    /// which idle workers and the duty keeper's seat take from, and the
+    /// pool shuts down only once it ended.  `Err(job)` if this thread
+    /// works for no pool of the system that takes duty tasks.
+    fn start_duty_task(job: crate::traits::component::duty::DutyJob) -> Result<(), crate::traits::component::duty::DutyJob> {
+        Err(job)
+    }
+
+    /// Whether the calling thread works for a pool of this system (as a
+    /// worker, or as the duty keeper in its seat).
+    fn on_worker() -> bool {
+        false
+    }
 }
 
 /// Accumulates configuration for a [`StackfulInitSystem`] before bringing up
@@ -73,6 +88,14 @@ pub trait StackfulBuilder<S: StackfulInitSystem>: Sized {
     /// Set the per-task ULT stack size in bytes. Defaults to the system's
     /// `STACK_SIZE` associated const if never called.
     fn stack_size(self, bytes: usize) -> Self;
+
+    /// Whether the pool takes duty tasks and offers the duty keeper a seat
+    /// (see [`StackfulInitSystem::start_duty_task`]); default true.  Off
+    /// for a pool that exists for one task only, such as the one a thread
+    /// that works for no pool runs a waiting duty's run on.
+    fn duty_tasks(self, _on: bool) -> Self {
+        self
+    }
 
     /// Standalone init: start the worker pool, then return. Everything the
     /// caller does *after* this call — including the call's own return —
@@ -114,10 +137,15 @@ pub trait StackfulBuilder<S: StackfulInitSystem>: Sized {
     /// reaching the guard's `Drop` while unwinding) and re-raised on the
     /// caller's own thread once teardown finishes normally — the same
     /// catch/re-raise shape `spawn`'s task boundary already uses.
+    ///
+    /// `f` runs on the caller's own stack and has finished before `run`
+    /// returns, so it may borrow from the caller and return a borrow (like
+    /// [`std::thread::scope`]). It must be `Send` because it can resume on
+    /// another worker's OS thread after a suspension.
     fn run<F, R>(self, f: F) -> R
     where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
+        F: FnOnce() -> R + Send,
+        R: Send,
     {
         let guard = self.init();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));

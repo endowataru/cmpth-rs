@@ -239,8 +239,10 @@ pub struct PostOptions {
     /// At most this long between a post and the serve covering it, while
     /// nobody calls `serve_now`.
     pub latency: std::time::Duration,
-    /// Where the consumer's `serve` may run (see [`crate::traits::DutyPlace`]).
-    pub place: crate::traits::DutyPlace,
+    /// The consumer's `serve` may wait (see
+    /// [`DutyService::register_sync_waiting`](crate::traits::DutyService::register_sync_waiting)):
+    /// it then runs only on the duty service's own thread.
+    pub waits: bool,
 }
 
 /// A delegator for posts: [`post`](Self::post) asks the consumer to catch

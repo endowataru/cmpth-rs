@@ -4,6 +4,7 @@
 //! [`stackless::scheduler::run_async`](crate::resumable::stackless::scheduler::run_async).
 
 use std::alloc::Layout;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use crate::traits::common::TlsSlot;
 use crate::resumable::common::external_queue::ExternalQueue;
@@ -59,6 +60,36 @@ pub struct Scheduler<S: WorkerSystem + PoolSystem> {
     /// [`task_pool`](Self::task_pool)'s `TaskDesc`/stealing-specific
     /// construction, just the same fixed-slot free-list mechanism.
     pub(crate) recursion_pool: S::RecursionPool,
+    /// The pool's duty tasks (runs of waiting duties).
+    pub(crate) duty: DutyTasks<S>,
+}
+
+/// A pool's duty tasks: runs of waiting duties started as its tasks
+/// ([`StackfulInitSystem::start_duty_task`](crate::traits::StackfulInitSystem::start_duty_task)).
+/// Woken, one goes to `queue`, not to a worker's run queue: every worker
+/// takes from it where it takes from the external queue, and the keeper,
+/// sitting in the pool's extra worker slot, once it waited the keeper's
+/// cost.
+pub(crate) struct DutyTasks<S: WorkerSystem + PoolSystem> {
+    pub(crate) queue: S::ExternalQueue,
+    /// Duty tasks started and not yet ended: the pool shuts down only at 0.
+    pub(crate) live: AtomicUsize,
+    /// Whether the pool takes duty tasks (until it shuts down).
+    pub(crate) open: AtomicBool,
+    /// Since when `queue` has tasks the keeper has not looked at
+    /// (`u64::MAX`: none).
+    pub(crate) ready_at: AtomicU64,
+}
+
+impl<S: WorkerSystem + PoolSystem> Default for DutyTasks<S> {
+    fn default() -> Self {
+        DutyTasks {
+            queue: S::ExternalQueue::default(),
+            live: AtomicUsize::new(0),
+            open: AtomicBool::new(false),
+            ready_at: AtomicU64::new(u64::MAX),
+        }
+    }
 }
 
 /// Threshold `S::RecursionPool` is configured with — reuses
@@ -113,6 +144,6 @@ where
     S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
 {
     idle_loop::<S, _>(wk, &shared.pool, || {
-        shared.external_queue.try_pop().map(S::SuspendedToken::from)
+        shared.external_queue.try_pop().or_else(|| shared.duty.queue.try_pop()).map(S::SuspendedToken::from)
     });
 }

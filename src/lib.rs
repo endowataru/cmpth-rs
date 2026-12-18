@@ -32,7 +32,7 @@ pub mod interchange;
 pub mod resumable;
 pub mod scoped;
 
-pub use traits::{BarrierWaitResult, StackfulParking, BlockOnSystem, Context, DutyLike, DutyOf, DutyPlace, DutyService, DutySystem, DutyToucherLike, DutyToucherOf, DutyWaiterOf, ContextPolicy, CallCx, CallSlot, Completion, DelegationSystem, DelegatorConsumer, Delegator, DelegatorRun, DualBarrier, FavorPosting, FavorServing, FnConsumer, PostConfig, PostOptions, PostConsumer, PostDelegator, PostDelegatorOf, PostFavor, PostingSystem, Ready, Ticket, DualMutex, HandoffTaskDesc, JoinHandleLike, NestableSystem, Poller, Resumable, ScopedStackfulTaskSystem, ScopedStacklessTaskSystem, StackfulBuilder, StackfulInitSystem, StackfulResumable, StackfulSyncSystem, StacklessBuilder, StacklessInitSystem, StacklessSyncSystem, SuspendableSystem, TaskDesc, TaskExitSink, TaskSystem, TlsAnchor, TlsSlot, SpawnableStackfulTaskSystem, Transfer, WakerTaskDesc, WorkerTlsAnchor};
+pub use traits::{BarrierWaitResult, StackfulParking, BlockOnSystem, Context, duty_fn, AsyncWaitingDuty, BlockingHost, DutyJob, DutyTaskHost, Duty, DutyBase, FnDuty, SyncWaitingDuty, DutyClock, DutyHandleLike, DutyHandleOf, DutyLike, WaitingDutySystem, DutyOf, DutyRequesterLike, DutyService, DutySystem, DutyWaitHint, DutyTimeOf, DutyToucherLike, DutyToucherOf, PeriodicDuty, ContextPolicy, CallCx, CallSlot, Completion, DelegationSystem, DelegatorConsumer, Delegator, DelegatorRun, DualBarrier, FavorPosting, FavorServing, FnConsumer, PostConfig, PostOptions, PostConsumer, PostDelegator, PostDelegatorOf, PostFavor, PostingSystem, Ready, Ticket, DualMutex, HandoffTaskDesc, JoinHandleLike, NestableSystem, Poller, Resumable, ScopedStackfulTaskSystem, ScopedStacklessTaskSystem, StackfulBuilder, StackfulInitSystem, StackfulResumable, StackfulSyncSystem, StacklessBuilder, StacklessInitSystem, StacklessSyncSystem, SuspendableSystem, TaskDesc, TaskExitSink, TaskSystem, TlsAnchor, TlsSlot, SpawnableStackfulTaskSystem, Transfer, WakerTaskDesc, WorkerTlsAnchor};
 pub use scoped::{DefaultScopedMarker, ScopedConfig, ScopedSystem, ScopedTaskSystem};
 pub use os::{available_parallelism, OsBarrier, OsCondvar, OsMutex, OsPoller, OsSystem, OsTls};
 pub use resumable::stackful::context::{LeanFrameContext, NativeContext};
@@ -44,14 +44,14 @@ pub use resumable::stackful::desc::{StackfulOnlyTaskDesc, StackfulTaskDesc};
 pub use resumable::stackless::desc::{AsyncTaskDesc, StacklessOnlyTaskDesc};
 pub use resumable::common::external_queue::{ExternalQueue, PollerUltQueue, StealPathQueue};
 pub use resumable::common::idle::{
-    CondvarWait, FixedCap, FutexWait, GoCap, HalfCap, IdlePolicy, ParkIdle, ParkWait, SearchCap, SearchIdle, SpinIdle,
+    CondvarWait, FixedCap, FutexWait, GoCap, HalfCap, IdlePolicy, ParkIdle, ParkWait, SearchCap, SearchIdle, SpinIdle, YieldIdle,
 };
 pub use resumable::common::lookup::{CurrentLookup, TlsCurrent};
 pub use resumable::common::steal::{RandomSteal, RandomSweepSteal, StealPolicy, SweepSteal};
 pub use resumable::common::dispatch::{DispatchPolicy, Site, StandardDispatch, TaskSources};
 pub use resumable::common::observe::{NoObserver, SchedObserver, StealOutcome};
 pub use resumable::common::idle::{IdleContext, IdleCx, IdleDuties};
-pub use resumable::common::duty::{DutyOptions, DutyDomain, DutyRegistry, GlobalDuties, NoDuties};
+pub use resumable::common::duty::{DutyDomain, DutyHandle, DutyOptions, DutyRegistry, DutyRequester, GlobalDuties, NoDuties, RegistryClock, StdClock};
 pub use resumable::common::worker_hooks::{BackgroundWorkers, NoHooks, PinWorkers, WorkerHooks};
 pub use resumable::stackless::lookup::InlineTlsCurrent;
 pub use resumable::common::pool::{DescPool, ReturnPool, SimplePool};
@@ -123,6 +123,21 @@ impl_with_defaults! {
 /// ([`HalfCap`], Tokio's limit): faster to pick up work when
 /// parallelism is low, at more energy.
 pub type ParkHalfDualTaskSystem = UltDualSystem<ParkHalfDualMarker>;
+
+#[doc(hidden)]
+pub struct YieldDualMarker;
+
+worker_tls_anchor!(YieldDualMarker);
+
+impl_with_defaults! {
+    impl UltDualConfig for YieldDualMarker {
+        type Idle = YieldIdle;
+    }
+}
+
+/// [`DefaultDualTaskSystem`] whose idle workers yield their OS thread after
+/// every empty round ([`YieldIdle`]): for more busy threads than CPUs.
+pub type YieldDualTaskSystem = UltDualSystem<YieldDualMarker>;
 
 #[doc(hidden)]
 pub struct DefaultNestedDualMarker;
