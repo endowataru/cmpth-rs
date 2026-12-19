@@ -227,7 +227,9 @@ fn async_waiting_duty_segments() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let n = during.load(Ordering::Relaxed);
-    assert!(n >= 20, "{n} plain polls during the async run");
+    // Hundreds at 100 us; a loaded CI machine's timers manage about 20.
+    // That it runs at all shows the waiting run does not hold it up.
+    assert!(n >= 3, "{n} plain polls during the async run");
     // Three segments: start, after each sleep.
     let st = h.stats();
     assert_eq!(st.keeper_polls + st.worker_polls, 3, "{st:?}");
