@@ -8,6 +8,47 @@ without a deprecation cycle (see README "Status").
 
 ## [Unreleased]
 
+### Changed
+
+- **A duty names when it next becomes worth running, and the scheduler
+  decides who runs it.**
+  - `DutyService::register(first, place, poll)` takes a poll that gets
+    the current time and returns when it next becomes worth running, or
+    `None` until requested.  It returns a handle (`DutyHandleLike`).  Its
+    `request` and its requesters' (`DutyRequesterLike`) only bring a run
+    forward, so requests from several threads never cancel each other.
+    Times are on the service's own clock (`DutyService::Clock:
+    DutyClock`; `DutyDomain::Clock: RegistryClock`, `StdClock` for the
+    provided domains) and are hints, not deadlines.
+  - A ready duty runs at once on a worker that loses nothing by it (an
+    idle worker, or a task's `yield_now`), most valuable first: the
+    parties blocked on it (its waiters, plus `DutyWaitHint::blocked_hint`)
+    per nanosecond of its measured cost.  The keeper runs it once the
+    blocked parties' lost time exceeds its cost plus
+    `DutyOptions::keeper_cost` (default 20 us), or after
+    `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.
+    `DutyOptions::keeper_spin` (default 0) keeps the keeper awake,
+    yielding its CPU, while a duty becomes ready within that time.  The
+    environment variables are `CMPTH_DUTY_KEEPER_COST_US`,
+    `CMPTH_DUTY_CAP_US` and `CMPTH_DUTY_KEEPER_SPIN_US`.
+  - Periods with backoff, waiters, deadlines and touches are
+    `PeriodicDuty`, built on these, with the same calls as before
+    (`DutyService::duty` / `on_demand`, `DutyLike`).  An obligation counts
+    as one blocked party once due, and a touch no longer keeps the keeper
+    asleep.
+  - `DutyService::Duty` is replaced by `DutyOf<S>` =
+    `PeriodicDuty<S::Duties>`, and `DutyRegistry::duty` / `on_demand` by
+    `DutyRegistry::register`.
+- **A task's `yield_now` runs the ready duties**, and a worker whose
+  yields find no ordinary work acts as idle: it yields its base thread
+  once such yields have gone on for 10 µs, and deferring a task there no
+  longer wakes a sleeping worker (`WorkerRunQueue::has_ordinary`).
+- **`block_on` on a ULT yields when its future woke during its own poll**
+  (a future that yields by waking itself, or a completion racing the
+  poll): it polls again after the worker's other ready tasks and the ready
+  duties, as `yield_now` does.  It used to re-poll at once, so such a wait
+  was a spin no other task of the worker could interrupt.
+
 ### Fixed
 
 - **`init()` leaked its pool.**  Dropping the guard never freed the
