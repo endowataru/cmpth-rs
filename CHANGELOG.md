@@ -14,7 +14,9 @@ without a deprecation cycle (see README "Status").
   decides who runs it.**
   - `DutyService::register(first, place, poll)` takes a poll that gets
     the current time and returns when it next becomes worth running, or
-    `None` until requested.  It returns a handle (`DutyHandleLike`).  Its
+    `None` until requested; `register_duty` takes a `Duty`, whose
+    `blocked` also says how many parties are blocked until it runs.  Both
+    return a handle (`DutyHandleLike`).  Its
     `request` and its requesters' (`DutyRequesterLike`) only bring a run
     forward, so requests from several threads never cancel each other.
     Times are on the service's own clock (`DutyService::Clock:
@@ -22,23 +24,29 @@ without a deprecation cycle (see README "Status").
     provided domains) and are hints, not deadlines.
   - A ready duty runs at once on a worker that loses nothing by it (an
     idle worker, or a task's `yield_now`), most valuable first: the
-    parties blocked on it (its waiters, plus `DutyWaitHint::blocked_hint`)
-    per nanosecond of its measured cost.  The keeper runs it once the
+    parties blocked on it (`Duty::blocked` of a duty registered through
+    `DutyService::register_duty`, plus `DutyWaitHint::blocked_hint`) per
+    nanosecond of its measured cost.  The keeper runs it once the
     blocked parties' lost time exceeds its cost plus
     `DutyOptions::keeper_cost` (default 20 us), or after
     `DutyOptions::idle_cap` (default 1 ms) if no one is blocked.
-    `DutyOptions::keeper_spin` (default 0) keeps the keeper awake,
-    yielding its CPU, while a duty becomes ready within that time.  The
-    environment variables are `CMPTH_DUTY_KEEPER_COST_US`,
-    `CMPTH_DUTY_CAP_US` and `CMPTH_DUTY_KEEPER_SPIN_US`.
-  - Periods with backoff, waiters, deadlines and touches are
-    `PeriodicDuty`, built on these, with the same calls as before
-    (`DutyService::duty` / `on_demand`, `DutyLike`).  An obligation counts
-    as one blocked party once due, and a touch no longer keeps the keeper
-    asleep.
-  - `DutyService::Duty` is replaced by `DutyOf<S>` =
-    `PeriodicDuty<S::Duties>`, and `DutyRegistry::duty` / `on_demand` by
-    `DutyRegistry::register`.
+    While a duty reports blocked parties, the keeper stays awake (yielding
+    its CPU) instead of sleeping on a timer coarser than the delays.  The
+    environment variables are `CMPTH_DUTY_KEEPER_COST_US` and
+    `CMPTH_DUTY_CAP_US`.
+  - Periods with backoff, deadlines and touches are `PeriodicDuty`,
+    built on these (`DutyService::duty` / `on_demand`, `DutyLike`).  An
+    obligation counts as one blocked party once due, and a touch no longer
+    keeps the keeper asleep.
+  - Removed:
+    - Waiters (`DutyLike::waiter`, `set_wait_period`,
+      `DutyToucherLike::waiter`, `DutyWaiterOf`): a resource that tasks
+      wait on reports them through `Duty::blocked`.
+    - `on_demand`'s wait period.
+    - `DutyService::Duty`, replaced by `DutyOf<S>` =
+      `PeriodicDuty<S::Duties>`.
+    - `DutyRegistry::duty` / `on_demand`, replaced by
+      `DutyRegistry::register`.
 - **A task's `yield_now` runs the ready duties**, and a worker whose
   yields find no ordinary work acts as idle: it yields its base thread
   once such yields have gone on for 10 µs, and deferring a task there no
