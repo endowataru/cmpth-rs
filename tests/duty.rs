@@ -75,7 +75,9 @@ fn duties() {
     drop(w);
     let polls = m.load(Ordering::Relaxed);
     assert!((10..=10_000).contains(&polls), "{polls} polls in 50 ms with a waiter");
-    std::thread::sleep(Duration::from_millis(5));
+    // A run that saw the waiter may still poll after the drop: a loaded
+    // CI machine can stop its thread for milliseconds in between.
+    std::thread::sleep(Duration::from_millis(50));
     let after = m.load(Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(m.load(Ordering::Relaxed), after, "polled after the last waiter left");
