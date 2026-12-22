@@ -1,0 +1,56 @@
+diff --git a/src/resumable/common/duty.rs b/src/resumable/common/duty.rs
+index 5c265e7..d1a54d1 100644
+--- a/src/resumable/common/duty.rs
++++ b/src/resumable/common/duty.rs
+@@ -321,7 +321,13 @@ impl<C> Drop for DutyHandle<C> {
+         }
+         drop(reg);
+         // A waiting duty's run in progress: no poll after the drop returns.
++        let t0 = now_ns();
++        let mut told = false;
+         while self.0.running.load(Ordering::Acquire) {
++            if !told && now_ns() - t0 > 2_000_000_000 {
++                told = true;
++                eprintln!("[trace] {} drop of {:p} waits 2 s: ready={} kp={} wp={} pending={} waits={}", now_ns(), Arc::as_ptr(&self.0), self.0.ready.load(Ordering::Relaxed), self.0.keeper_polls.load(Ordering::Relaxed), self.0.worker_polls.load(Ordering::Relaxed), self.0.pending.load(Ordering::Relaxed), self.0.waits);
++            }
+             std::thread::yield_now();
+         }
+     }
+@@ -695,6 +701,7 @@ impl DutyRegistry {
+                         // Ours alone: run it once ready, after the lock.
+                         let ready = d.half_due();
+                         if now >= ready {
++                            eprintln!("[trace] {} keeper start {:p} ready={} kp={} wp={}", now, Arc::as_ptr(d), ready, d.keeper_polls.load(Ordering::Relaxed), d.worker_polls.load(Ordering::Relaxed));
+                             d.running.store(true, Ordering::Relaxed);
+                             waiting.push(Arc::clone(d));
+                         } else {
+@@ -723,6 +730,7 @@ impl DutyRegistry {
+             if !waiting.is_empty() {
+                 for d in waiting {
+                     run(&d, true);
++                    eprintln!("[trace] {} keeper end {:p} ready={} kp={}", now_ns(), Arc::as_ptr(&d), d.ready.load(Ordering::Relaxed), d.keeper_polls.load(Ordering::Relaxed));
+                     d.running.store(false, Ordering::Release);
+                 }
+                 continue;
+diff --git a/src/traits/system/duty.rs b/src/traits/system/duty.rs
+index 58dc566..819455d 100644
+--- a/src/traits/system/duty.rs
++++ b/src/traits/system/duty.rs
+@@ -67,7 +67,16 @@ impl<S: crate::traits::StackfulInitSystem + 'static, D: SyncWaitingDuty> SyncWai
+     fn run(&self, now: D::Time) -> Option<D::Time> {
+         use crate::traits::StackfulBuilder;
+         let d = std::sync::Arc::clone(&self.0);
+-        S::builder().workers(1).run(move || d.run(now))
++        let d0 = std::sync::Arc::as_ptr(&self.0);
++        eprintln!("[trace] pool start for {:p} on {:?}", d0, std::thread::current().name());
++        let r = S::builder().workers(1).run(move || {
++            eprintln!("[trace] root starts");
++            let r = d.run(now);
++            eprintln!("[trace] root ends");
++            r
++        });
++        eprintln!("[trace] pool end for {:p}", d0);
++        r
+     }
+ }
+ 
