@@ -46,6 +46,11 @@ fn waiting_duty_suspends() {
     // About 500 at 100 us; a stalled keeper would give 0.
     assert!(n >= 20, "{n} plain polls while the waiting duty waited");
     assert_eq!(*lock.lock(), 1);
+    // The run is counted after it returns, a little after `during`.
+    let t0 = Instant::now();
+    while waiting.stats().keeper_polls == 0 && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(waiting.stats().keeper_polls, 1);
     drop(waiting);
     drop(plain);
@@ -161,7 +166,12 @@ fn async_waiting_duty_segments() {
     // Hundreds at 100 us; a loaded CI machine's timers manage about 20.
     // That it runs at all shows the waiting run does not hold it up.
     assert!(n >= 3, "{n} plain polls during the async run");
-    // Three segments: start, after each sleep.
+    // Three segments: start, after each sleep.  The last is counted after
+    // it returns, a little after `during`.
+    let t0 = Instant::now();
+    while h.stats().keeper_polls + h.stats().worker_polls < 3 && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let st = h.stats();
     assert_eq!(st.keeper_polls + st.worker_polls, 3, "{st:?}");
     // Done, and it named no next run: it stays still.
