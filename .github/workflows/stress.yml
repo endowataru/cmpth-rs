@@ -1,0 +1,47 @@
+name: Stress
+# Runs the test suite repeatedly to catch rare hangs.  A run that exceeds
+# its limit has the stacks of its test processes saved as an artifact.
+on:
+  push:
+    branches: [ci/stress]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  stress:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        ref: [d71a9217a1e3e7060e529156bfaf3419277e3af0, dc929bd28288c3d52de38b45f05993ef3caefc6a]
+        shard: [1, 2]
+        include:
+          - os: ubuntu-latest
+            ref: d71a9217a1e3e7060e529156bfaf3419277e3af0
+            shard: 1
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: driver
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+      - run: rustup update stable && rustup default stable
+      - name: Build tests
+        working-directory: src
+        run: |
+          cargo test --release --workspace --no-run
+          cargo test --workspace --no-run
+      - name: Repeat
+        working-directory: src
+        run: bash ../driver/.github/stress.sh 50 300 ../out
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-${{ matrix.os }}-${{ matrix.ref }}-${{ matrix.shard }}
+          path: out
