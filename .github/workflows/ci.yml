@@ -23,8 +23,12 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup update stable && rustup default stable
       - run: cargo build --release --workspace
+      # A hung test fails its step instead of the job's whole budget; the
+      # test harness has named it by then ("running for over 60 seconds").
       - run: cargo test --release --workspace
+        timeout-minutes: 5
       - run: cargo test --workspace
+        timeout-minutes: 5
       - run: cargo doc --no-deps -p cmpth
         env:
           RUSTDOCFLAGS: -D warnings
