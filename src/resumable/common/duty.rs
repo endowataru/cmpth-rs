@@ -477,6 +477,10 @@ impl DutyRegistry {
         first: Option<C::Time>,
         duty: D,
     ) -> DutyHandle<C> {
+        // Its segments run under the registry's lock (on an idle worker or
+        // the keeper).  A first `sleep` there registered the timers' duty,
+        // which takes that lock again and hung: register it now.
+        timers();
         let w = AsyncWork::<C, D> { duty: Arc::new(duty), fut: UnsafeCell::new(None), _c: PhantomData };
         DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::AsyncWaiting), PhantomData)
     }
