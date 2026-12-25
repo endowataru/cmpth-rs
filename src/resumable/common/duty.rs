@@ -245,12 +245,30 @@ impl Inner {
         old & (RUNNING | DEAD) == 0
     }
 
-    /// Give the claim back.
+    /// Give the claim back.  The next plan is worked out before: once the
+    /// claim is gone, the duty may be dropped, and none of its code runs
+    /// after that.
     fn release(&self) {
-        let old = self.state.fetch_and(!(RUNNING | MISSED), Ordering::AcqRel);
-        self.home.half_due.fetch_min(self.half_due(), Ordering::Relaxed);
-        if old & MISSED != 0 {
-            replan(self);
+        let mut missed = false;
+        loop {
+            let ready = self.ready();
+            let due = if !missed { NEVER } else if self.waits { ready } else { self.due_time() };
+            match self.state.compare_exchange(RUNNING, 0, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.home.half_due.fetch_min(ready, Ordering::Relaxed);
+                    self.home.wake_keeper_by(due);
+                    return;
+                }
+                Err(s) if s & DEAD != 0 => {
+                    self.state.fetch_and(!(RUNNING | MISSED), Ordering::Release);
+                    return;
+                }
+                // Someone planned without it: with what they left, again.
+                Err(_) => {
+                    missed = true;
+                    self.state.fetch_and(!MISSED, Ordering::AcqRel);
+                }
+            }
         }
     }
 
@@ -378,8 +396,9 @@ impl<C> Drop for DutyHandle<C> {
         // (The run may need this very worker: yield the way its host says.)
         while self.0.state.load(Ordering::Acquire) & RUNNING != 0 {
             match &self.0.host {
-                Some(h) => h.yield_now(),
-                None => std::thread::yield_now(),
+                // (A duty's step must not suspend.)
+                Some(h) if !Frame::any_here() => h.yield_now(),
+                _ => std::thread::yield_now(),
             }
         }
     }
@@ -403,6 +422,12 @@ impl Frame {
     #[inline(never)]
     fn swap(f: *const Frame) -> *const Frame {
         FRAMES.replace(f)
+    }
+
+    /// Whether the caller is in some duty's step.
+    #[inline(never)]
+    fn any_here() -> bool {
+        !FRAMES.get().is_null()
     }
 
     #[inline(never)]
@@ -726,15 +751,9 @@ fn replan(i: &Inner) {
     let r = i.home;
     r.half_due.fetch_min(i.half_due(), Ordering::Relaxed);
     // A parked worker's deadline only moves when it wakes: the keeper
-    // covers anything earlier.  The fence pairs with the keeper's: either
+    // covers anything earlier.  Its fence pairs with the keeper's: either
     // it sees our due time or we see its plan.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    let due = if i.waits { i.half_due() } else { i.due() };
-    if due < r.planned.load(Ordering::Relaxed) {
-        if let Some(k) = r.keeper.get() {
-            k.unpark();
-        }
-    }
+    r.wake_keeper_by(if i.waits { i.half_due() } else { i.due() });
 }
 
 /// Run `d`, claimed by the caller, and plan its next run.  A request made
@@ -889,11 +908,15 @@ impl DutyRegistry {
         }
     }
 
-    /// Wake the keeper if it plans to look later than `at`.
+    /// Wake the keeper if it plans to look later than `at`.  Its plan is
+    /// lowered too: awake, it only looks at that.
     pub(crate) fn wake_keeper_by(&self, at: u64) {
         std::sync::atomic::fence(Ordering::SeqCst);
         if at < self.planned.load(Ordering::Relaxed) {
-            self.wake_keeper();
+            self.planned.fetch_min(at, Ordering::Relaxed);
+            if let Some(k) = self.keeper.get() {
+                k.unpark();
+            }
         }
     }
 
@@ -933,7 +956,7 @@ impl DutyRegistry {
         let mut plain = Vec::new();
         let mut waiting = Vec::new();
         let mut tasks = false;
-        let (next, pulled) = {
+        let (next, pulled, again) = {
             let reg = self.reg.lock().unwrap();
             let now = now_ns();
             // Due times of the duties only the keeper runs, and of the
@@ -954,7 +977,8 @@ impl DutyRegistry {
                     plain.push(Arc::clone(d));
                     continue;
                 }
-                pulled |= d.pulled() != 0;
+                // (One that runs now: its runner tells us the next time.)
+                pulled |= due != NEVER && d.pulled() != 0;
                 any = any.min(due);
             }
             self.update_half_due(&reg);
@@ -976,8 +1000,9 @@ impl DutyRegistry {
             }
             let busy = tasks || !plain.is_empty() || !waiting.is_empty();
             let next = if busy { 0 } else { mine.min(any) };
-            self.planned.store(next, Ordering::Relaxed);
-            (next, pulled)
+            // Something came up while we planned: plan again.
+            let again = self.planned.swap(next, Ordering::Relaxed) != NEVER;
+            (next, pulled, again)
         };
         // Without the lock.  The next round plans again.
         for d in &plain {
@@ -998,7 +1023,7 @@ impl DutyRegistry {
             }
             return;
         }
-        if !plain.is_empty() {
+        if !plain.is_empty() || again {
             return;
         }
         if seat.is_none() && self.seat_offered.load(Ordering::Relaxed) {
@@ -1008,7 +1033,7 @@ impl DutyRegistry {
             // Someone is blocked on a duty, and it is due in less than
             // a sleep's timer resolves: stay awake, yielding the CPU,
             // until the plan is due.
-            while now_ns() < next {
+            while now_ns() < self.planned.load(Ordering::Relaxed) {
                 std::thread::yield_now();
             }
             return;
@@ -1057,10 +1082,10 @@ impl DutyRegistry {
         }
         // We run the first now; other idle workers may take the rest.
         self.half_due.store(if ready.len() > 1 { now } else { half_due }, Ordering::Relaxed);
-        drop(reg);
         if ready.len() > 1 {
             ready.sort_by_cached_key(|d| std::cmp::Reverse(d.value()));
         }
+        drop(reg);
         for d in &ready {
             if d.waits {
                 // Started as a task of this worker's pool, if it takes
