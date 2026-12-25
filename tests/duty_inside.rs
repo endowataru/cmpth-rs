@@ -196,3 +196,34 @@ fn no_code_after_drop() {
     });
     assert_eq!(late.load(Ordering::SeqCst), 0, "a dropped duty's code ran");
 }
+
+/// A `num_blocked` that panics ends its duty, as a panicking run does.
+#[test]
+fn panic_in_num_blocked() {
+    use cmpth::Duty;
+    struct Bad(Arc<AtomicU32>);
+    impl DutyBase for Bad {
+        type Time = Instant;
+        const HAS_NUM_BLOCKED: bool = true;
+        fn num_blocked(&self) -> u32 {
+            self.0.fetch_add(1, Ordering::Release);
+            panic!("num_blocked panics (expected)");
+        }
+    }
+    impl Duty for Bad {
+        fn run(&self, _now: Instant) -> Option<Instant> {
+            None
+        }
+    }
+    let calls = Arc::new(AtomicU32::new(0));
+    let bad = D::register(Some(now()), Bad(calls.clone()));
+    let ok = Arc::new(AtomicBool::new(false));
+    let o = ok.clone();
+    let good = D::register(Some(now()), duty_fn(move |_| {
+        o.store(true, Ordering::Release);
+        None
+    }));
+    wait("panic_in_num_blocked", &ok);
+    assert!(calls.load(Ordering::Acquire) >= 1);
+    drop((bad, good));
+}

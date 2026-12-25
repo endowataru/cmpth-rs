@@ -219,8 +219,16 @@ struct Inner {
 
 impl Inner {
     /// Parties it reports blocked on it ([`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked)).
+    /// If that panics, the duty is dead, as if its run had: the caller may
+    /// hold the registry's lock, or be the keeper.
     fn pulled(&self) -> u32 {
-        if self.pulls { self.work.num_blocked() } else { 0 }
+        if !self.pulls || self.state.load(Ordering::Relaxed) & DEAD != 0 {
+            return 0;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work.num_blocked())).unwrap_or_else(|_| {
+            self.state.fetch_or(DEAD, Ordering::Relaxed);
+            0
+        })
     }
 
     /// Parties blocked until it runs.
@@ -255,7 +263,7 @@ impl Inner {
             let due = if !missed { NEVER } else if self.waits { ready } else { self.due_time() };
             match self.state.compare_exchange(RUNNING, 0, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
-                    self.home.half_due.fetch_min(ready, Ordering::Relaxed);
+                    self.home.lower_half_due(ready);
                     self.home.wake_keeper_by(due);
                     return;
                 }
@@ -749,7 +757,7 @@ pub(crate) fn ns(d: Duration) -> u64 {
 /// `i` may be due earlier than planned: tell idle workers and the keeper.
 fn replan(i: &Inner) {
     let r = i.home;
-    r.half_due.fetch_min(i.half_due(), Ordering::Relaxed);
+    r.lower_half_due(i.half_due());
     // A parked worker's deadline only moves when it wakes: the keeper
     // covers anything earlier.  Its fence pairs with the keeper's: either
     // it sees our due time or we see its plan.
@@ -866,9 +874,24 @@ pub(crate) trait SeatRound {
 }
 
 impl DutyRegistry {
+    /// Work out `half_due` anew: raise it first ([`reset_half_due`]), then
+    /// look at the duties and lower it.
+    ///
+    /// [`reset_half_due`]: Self::reset_half_due
     fn update_half_due(&self, duties: &[Arc<Inner>]) {
-        let h = duties.iter().map(|d| d.half_due()).min().unwrap_or(NEVER);
-        self.half_due.store(h, Ordering::Relaxed);
+        self.reset_half_due();
+        self.lower_half_due(duties.iter().map(|d| d.half_due()).min().unwrap_or(NEVER));
+    }
+
+    /// Before looking at the duties to work out `half_due`: a lowering this
+    /// overwrites is one whose cause (a request) the caller then sees; a
+    /// later one stays.
+    fn reset_half_due(&self) {
+        self.half_due.swap(NEVER, Ordering::AcqRel);
+    }
+
+    fn lower_half_due(&self, to: u64) {
+        self.half_due.fetch_min(to, Ordering::Release);
     }
 
     /// Offer the keeper a seat in a pool.  It sits in one at a time: in
@@ -1072,6 +1095,7 @@ impl DutyRegistry {
         // The ready ones, most valuable first; seldom more than a few.
         let mut ready: Vec<Arc<Inner>> = Vec::new();
         let mut half_due = NEVER;
+        self.reset_half_due();
         for d in reg.iter() {
             let t = d.half_due();
             if now >= t {
@@ -1081,7 +1105,7 @@ impl DutyRegistry {
             }
         }
         // We run the first now; other idle workers may take the rest.
-        self.half_due.store(if ready.len() > 1 { now } else { half_due }, Ordering::Relaxed);
+        self.lower_half_due(if ready.len() > 1 { now } else { half_due });
         if ready.len() > 1 {
             ready.sort_by_cached_key(|d| std::cmp::Reverse(d.value()));
         }
