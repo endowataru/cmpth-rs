@@ -14,6 +14,7 @@ use crate::resumable::common::thread::{align_down, drop_stack_result, JoinHandle
 use crate::resumable::stackful::system::StackfulSchedulerSystem;
 use crate::resumable::common::desc::{HasExternalQueue, SuspendedTaskToken, TaskDesc, TaskDescCore, TaskExitSink};
 use crate::resumable::stackful::desc::{HasCtx, StackfulTaskDesc};
+use crate::resumable::common::waker::{of_other_pool, push_continuation};
 use crate::resumable::common::worker::{DescWorkerOps, LocalQueue, TaskPool, WorkerOps};
 use crate::resumable::stackful::worker::{ContextSwitcher, StackfulWorker};
 
@@ -273,7 +274,12 @@ where
     S::Worker: TaskPool<S>,
 {
     fn resume(&self, cont: <S::Desc as TaskDesc>::Suspended) {
-        self.wk.push(cont.into());
+        if of_other_pool::<S>(self.wk, &cont) {
+            // A joiner in another pool goes on there.
+            push_continuation::<S>(cont);
+        } else {
+            self.wk.push(cont.into());
+        }
     }
 
     fn reclaim(&self) {
@@ -312,6 +318,14 @@ where
         // Direct handoff: switch straight to the parked joiner.
         let sr = match val { Ok(v) => StackResult::Ok(v), Err(e) => StackResult::Err(e) };
         unsafe { result_ptr.write(sr) };
+        if of_other_pool::<S>(wk, &j_token) {
+            // ... unless it is in another pool: it goes on there, once we
+            // are off this stack, which it frees.
+            wk.exit_to_sched(move |_wk| {
+                desc.commit_finished();
+                push_continuation::<S>(j_token);
+            })
+        }
         wk.exit_to_cont(j_token, move |_wk| {
             desc.commit_finished();
         })

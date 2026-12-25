@@ -11,8 +11,8 @@
 //!   on the `basic_return_pool` design in the C++ reference implementation.
 //!
 //! Both are thin typed wrappers around the same free-list core as
-//! [`BlockPool`] (see `PoolNode`/`node_take`/`node_give`): the pool
-//! linkage (`next`/`alloc_wk`/`oversized`) is not a `TaskDesc` field —
+//! [`BlockPool`] (see `PoolNode`/`node_take`/`node_give_home`): the pool
+//! linkage (`next`/`home`) is not a `TaskDesc` field —
 //! it lives in a `Node<D>` the pool prepends around the descriptor, the
 //! same way `BlockPool` prepends a `BlockHeader` around its type-erased
 //! payloads. Descriptor pools know `D` at compile time, so the node<->payload
@@ -27,7 +27,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::mem::offset_of;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::resumable::common::desc::TaskDescAlloc;
 use crate::resumable::common::stack::{HeapStack, StackAlloc};
@@ -78,7 +78,8 @@ pub trait DescPool<D: TaskDescAlloc>: Send + Sync + 'static {
     fn alloc(&self, wk_num: usize, has_handle: bool, size: usize) -> *mut D;
 
     /// Return a finished descriptor from worker `wk_num` back to the pool
-    /// (or free it directly, if it was an oversized one-off allocation).
+    /// (or free it directly, if it was an oversized one-off allocation or
+    /// comes from another pool).
     ///
     /// # Safety
     /// No other references to `desc` may exist after this call.
@@ -90,15 +91,40 @@ pub trait DescPool<D: TaskDescAlloc>: Send + Sync + 'static {
 // ---------------------------------------------------------------------------
 
 /// A type usable as a node in the free-list machinery shared by every pool
-/// in this module: an intrusive `next` link plus a home-worker index. The
-/// bookkeeping functions below (`node_take`/`node_give`) only ever touch
+/// in this module: an intrusive `next` link plus its [`Home`]. The
+/// bookkeeping functions below (`node_take`/`node_give_home`) only ever touch
 /// these two fields — they never look at whatever payload sits behind the
 /// node — so the same implementation serves both `Node<D>` (a real,
 /// compile-time-known `D` behind it) and `BlockHeader` (opaque
 /// type-erased bytes behind it).
 trait PoolNode: Sized {
     fn next(&self) -> &Cell<*mut Self>;
-    fn alloc_wk(&self) -> &Cell<usize>;
+    fn home(&self) -> Home;
+}
+
+/// Where a node goes back to: a pool and the worker of it that allocated
+/// the node.  One word, so that the usual case, a node freed by its own
+/// worker, is known from a single comparison.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Home(u64);
+
+impl Home {
+    #[inline(always)]
+    fn new(pool: u32, wk_num: usize) -> Self {
+        Home((pool as u64) << 32 | wk_num as u64)
+    }
+
+    /// The [`new_pool_id`] of the pool; 0 for a one-off allocation, which
+    /// goes back to none.
+    #[inline(always)]
+    fn pool(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn wk_num(self) -> usize {
+        self.0 as u32 as usize
+    }
 }
 
 /// Free-list node wrapping a compile-time-known payload `D`. The pool-only
@@ -109,14 +135,24 @@ trait PoolNode: Sized {
 /// known here.
 pub(crate) struct Node<D> {
     next: Cell<*mut Node<D>>,
-    alloc_wk: Cell<usize>,
-    oversized: Cell<bool>,
+    home: Home,
     payload: D,
+}
+
+/// A number no other pool of the process has or had (an address could be
+/// used again): a descriptor finished in another pool of the same system
+/// than its own (a task joined from there) is freed, not put on that
+/// pool's lists, which are sized for its own workers and stacks.
+fn new_pool_id() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(id != 0, "cmpth: out of pool numbers");
+    id
 }
 
 impl<D> PoolNode for Node<D> {
     fn next(&self) -> &Cell<*mut Self> { &self.next }
-    fn alloc_wk(&self) -> &Cell<usize> { &self.alloc_wk }
+    fn home(&self) -> Home { self.home }
 }
 
 impl<D> Node<D> {
@@ -140,12 +176,11 @@ impl<D> Node<D> {
     /// for the one-off root async descriptor, allocated before any worker
     /// (hence any pool) exists, but still dealloc'd through the pool later
     /// like any other completed async task — see that function's own doc
-    /// comment for why it needs `oversized = true` from birth.
-    pub(crate) fn wrap_fresh(alloc_wk: usize, oversized: bool, payload: D) -> *mut D {
+    /// comment for why it is a one-off (`pool` 0) from birth.
+    pub(crate) fn wrap_fresh(alloc_wk: usize, pool: u32, payload: D) -> *mut D {
         let node = Box::into_raw(Box::new(Node {
             next: Cell::new(null_mut()),
-            alloc_wk: Cell::new(alloc_wk),
-            oversized: Cell::new(oversized),
+            home: Home::new(pool, alloc_wk),
             payload,
         }));
         Self::payload_of(node)
@@ -216,34 +251,48 @@ fn node_take<N: PoolNode>(workers: &[WorkerEntry<N>], wk_num: usize) -> Option<*
     None
 }
 
-/// Return `node` (originally allocated by worker `(*node).alloc_wk()`) to
-/// the pool from `cur_wk`: push directly to `cur_wk`'s own local list if
-/// it's the home worker, otherwise stage in `pro_arrays[cur_wk][alloc_wk]`,
-/// batch-flushing to the home worker's remote mailbox under one lock
-/// acquisition once the staging list reaches `threshold`.
+/// Return `node` to the local list of worker `cur_wk` of pool `pool_id`, if
+/// that is its [`Home`].  `false`: it is not, and the node is still the
+/// caller's.
+///
+/// Callers keep what follows a `false` out of line: this is the fork-join
+/// fast path, inlined into every `parallel_call`.
 ///
 /// # Safety
-/// `node` must not be referenced again after this call.
-#[inline]
-unsafe fn node_give<N: PoolNode>(
+/// `node` must not be referenced again after this call returns `true`.
+#[inline(always)]
+#[must_use]
+unsafe fn node_give_home<N: PoolNode>(
+    workers: &[WorkerEntry<N>],
+    pool_id: u32,
+    cur_wk: usize,
+    node: *mut N,
+) -> bool {
+    if unsafe { (*node).home() } != Home::new(pool_id, cur_wk) {
+        return false;
+    }
+    let we = unsafe { workers.get_unchecked(cur_wk) };
+    let con_local = unsafe { &mut *we.local.con_local.get() };
+    unsafe { (*node).next().set(*con_local) };
+    *con_local = node;
+    true
+}
+
+/// Return `node`, allocated by another worker of the pool: stage it in
+/// `pro_arrays[cur_wk][alloc_wk]`, batch-flushing to the home worker's
+/// remote mailbox under one lock acquisition once the staging list reaches
+/// `threshold`.
+///
+/// # Safety
+/// `node` must be of this pool and not be referenced again after this call.
+unsafe fn node_give_remote<N: PoolNode>(
     workers: &[WorkerEntry<N>],
     pro_arrays: &[UnsafeCell<Vec<ProList<N>>>],
     cur_wk: usize,
     node: *mut N,
     threshold: usize,
 ) {
-    let alloc_wk = unsafe { (*node).alloc_wk().get() };
-
-    if alloc_wk == cur_wk {
-        // Home worker: push directly to the lock-free local list.
-        let we = unsafe { workers.get_unchecked(cur_wk) };
-        let con_local = unsafe { &mut *we.local.con_local.get() };
-        unsafe { (*node).next().set(*con_local) };
-        *con_local = node;
-        return;
-    }
-
-    // Non-home worker: stage in pro_arrays[cur_wk][alloc_wk].
+    let alloc_wk = unsafe { (*node).home() }.wk_num();
     let pro_arr = unsafe { &mut *pro_arrays.get_unchecked(cur_wk).get() };
     let pro = unsafe { pro_arr.get_unchecked_mut(alloc_wk) };
     let old_num = pro.num;
@@ -337,6 +386,7 @@ fn drop_all_nodes<N: PoolNode>(
 /// `CAP` is the maximum number of descriptors retained per worker; excess
 /// descriptors are freed immediately.
 pub struct SimplePool<D: TaskDescAlloc, A: StackAlloc = HeapStack, const CAP: usize = 256> {
+    id: u32,
     stack_size: usize,
     lists: Box<[UnsafeCell<Vec<*mut Node<D>>>]>,
     _alloc: PhantomData<A>,
@@ -351,14 +401,14 @@ impl<D: TaskDescAlloc, A: StackAlloc, const CAP: usize> DescPool<D> for SimplePo
         let lists = (0..num_workers)
             .map(|_| UnsafeCell::new(Vec::new()))
             .collect();
-        SimplePool { stack_size, lists, _alloc: PhantomData }
+        SimplePool { id: new_pool_id(), stack_size, lists, _alloc: PhantomData }
     }
 
     fn alloc(&self, wk_num: usize, has_handle: bool, size: usize) -> *mut D {
         if size > self.stack_size {
             // Oversized: one-off allocation, bypasses the free list entirely.
             let payload = D::alloc(size, has_handle);
-            return Node::wrap_fresh(wk_num, true, payload);
+            return Node::wrap_fresh(wk_num, 0, payload);
         }
 
         let list = unsafe { &mut *self.lists[wk_num].get() };
@@ -369,14 +419,14 @@ impl<D: TaskDescAlloc, A: StackAlloc, const CAP: usize> DescPool<D> for SimplePo
             }
             None => {
                 let payload = D::alloc_with(A::alloc_stack(self.stack_size).into(), has_handle);
-                Node::wrap_fresh(wk_num, false, payload)
+                Node::wrap_fresh(wk_num, self.id, payload)
             }
         }
     }
 
     unsafe fn dealloc(&self, wk_num: usize, desc: *mut D) {
         let node = Node::node_of(desc);
-        if unsafe { (*node).oversized.get() } {
+        if unsafe { (*node).home }.pool() != self.id {
             unsafe { free_desc(desc) };
             return;
         }
@@ -485,6 +535,7 @@ unsafe impl<D> Sync for WorkerEntry<D> {}
 ///    pop from the newly-filled local list.
 /// 3. If still empty, allocate fresh with `D::alloc_with`.
 pub struct ReturnPool<D: TaskDescAlloc, A: StackAlloc = HeapStack, const THRESHOLD: usize = 16> {
+    id: u32,
     stack_size: usize,
     workers: Box<[WorkerEntry<Node<D>>]>,
     /// `pro_arrays[cur_wk]` is a `Vec<ProList<Node<D>>>` of length
@@ -503,14 +554,14 @@ impl<D: TaskDescAlloc, A: StackAlloc, const THRESHOLD: usize> DescPool<D> for Re
     fn new_pool(num_workers: usize, stack_size: usize) -> Self {
         assert!(THRESHOLD >= 1, "ReturnPool THRESHOLD must be >= 1");
         let (workers, pro_arrays) = new_workers_and_pro_arrays(num_workers);
-        ReturnPool { stack_size, workers, pro_arrays, _alloc: PhantomData }
+        ReturnPool { id: new_pool_id(), stack_size, workers, pro_arrays, _alloc: PhantomData }
     }
 
     fn alloc(&self, wk_num: usize, has_handle: bool, size: usize) -> *mut D {
         if size > self.stack_size {
             // Oversized: one-off allocation, bypasses the free list entirely.
             let payload = D::alloc(size, has_handle);
-            return Node::wrap_fresh(wk_num, true, payload);
+            return Node::wrap_fresh(wk_num, 0, payload);
         }
 
         match node_take(&self.workers, wk_num) {
@@ -521,18 +572,30 @@ impl<D: TaskDescAlloc, A: StackAlloc, const THRESHOLD: usize> DescPool<D> for Re
             None => {
                 // Miss: allocate fresh and record the home worker.
                 let payload = D::alloc_with(A::alloc_stack(self.stack_size).into(), has_handle);
-                Node::wrap_fresh(wk_num, false, payload)
+                Node::wrap_fresh(wk_num, self.id, payload)
             }
         }
     }
 
     unsafe fn dealloc(&self, cur_wk: usize, desc: *mut D) {
         let node = Node::node_of(desc);
-        if unsafe { (*node).oversized.get() } {
-            unsafe { free_desc(desc) };
-            return;
+        if !unsafe { node_give_home(&self.workers, self.id, cur_wk, node) } {
+            unsafe { self.dealloc_away(cur_wk, node) };
         }
-        unsafe { node_give(&self.workers, &self.pro_arrays, cur_wk, node, THRESHOLD) };
+    }
+}
+
+impl<D: TaskDescAlloc, A: StackAlloc, const THRESHOLD: usize> ReturnPool<D, A, THRESHOLD> {
+    /// [`dealloc`](DescPool::dealloc) of a descriptor that is not worker
+    /// `cur_wk`'s own.
+    #[cold]
+    #[inline(never)]
+    unsafe fn dealloc_away(&self, cur_wk: usize, node: *mut Node<D>) {
+        if unsafe { (*node).home }.pool() == self.id {
+            unsafe { node_give_remote(&self.workers, &self.pro_arrays, cur_wk, node, THRESHOLD) };
+        } else {
+            unsafe { free_desc(Node::payload_of(node)) };
+        }
     }
 }
 
@@ -552,7 +615,7 @@ impl<D: TaskDescAlloc, A: StackAlloc, const THRESHOLD: usize> Drop for ReturnPoo
 /// construction. No per-call size: `alloc`/`dealloc` only need `wk_num`.
 ///
 /// This is the same fixed-slot free-list mechanism [`ReturnPool`] uses for
-/// descriptors (both are thin wrappers around `node_take`/`node_give`),
+/// descriptors (both are thin wrappers around `node_take`/`node_give_home`),
 /// generalized to raw, type-erased bytes for callers with no concrete `D`
 /// known at compile time — see [`DynamicPool`]'s doc comment for why
 /// `recurse` specifically needs that erasure.
@@ -567,9 +630,22 @@ pub(crate) trait StaticPool: Sync + 'static {
     /// Return a block from worker `wk_num` to the pool.
     ///
     /// # Safety
-    /// `ptr` must have come from [`alloc`](Self::alloc) on this same pool,
-    /// and no other references to it may exist after this call.
+    /// `ptr` must have come from [`alloc`](Self::alloc) on a pool made with
+    /// the same `layout` as this one, or from
+    /// [`alloc_unpooled`](Self::alloc_unpooled) with it, and no other
+    /// references to it may exist after this call. A block of another pool
+    /// is freed, not kept.
     unsafe fn dealloc(&self, wk_num: usize, ptr: *mut u8);
+
+    /// Allocate a block that any pool made with `layout` accepts, with no
+    /// pool at hand.
+    fn alloc_unpooled(layout: Layout) -> *mut u8;
+
+    /// Free a block with no pool at hand.
+    ///
+    /// # Safety
+    /// As for [`dealloc`](Self::dealloc), for pools made with `layout`.
+    unsafe fn dealloc_unpooled(layout: Layout, ptr: *mut u8);
 }
 
 /// A pool where allocation size varies per call, served from a
@@ -598,10 +674,21 @@ pub trait DynamicPool: Sync + 'static {
     /// Return a block to the pool.
     ///
     /// # Safety
-    /// `ptr` must have come from [`alloc`](Self::alloc) on this same pool
-    /// with this same `layout`, and no other references to it may exist
-    /// after this call.
+    /// `ptr` must have come from [`alloc`](Self::alloc) with this same
+    /// `layout`, on a pool made with the same `threshold` as this one, or
+    /// from [`alloc_unpooled`](Self::alloc_unpooled) with both, and no other
+    /// references to it may exist after this call.
     unsafe fn dealloc(&self, wk_num: usize, ptr: *mut u8, layout: Layout);
+
+    /// Allocate a block that any pool made with `threshold` accepts, with
+    /// no pool at hand (outside every worker).
+    fn alloc_unpooled(threshold: Layout, layout: Layout) -> *mut u8;
+
+    /// Return a block with no pool at hand.
+    ///
+    /// # Safety
+    /// As for [`dealloc`](Self::dealloc), for pools made with `threshold`.
+    unsafe fn dealloc_unpooled(threshold: Layout, ptr: *mut u8, layout: Layout);
 }
 
 // ---------------------------------------------------------------------------
@@ -610,22 +697,24 @@ pub trait DynamicPool: Sync + 'static {
 
 /// Free-list node prepended (hidden) before every block [`BlockPool`] hands
 /// out — the type-erased counterpart to `Node<D>`, for payloads with no
-/// compile-time-known type to carry `next`/`alloc_wk` as real fields.
+/// compile-time-known type to carry `next`/`home` as real fields.
 struct BlockHeader {
     next: Cell<*mut BlockHeader>,
-    alloc_wk: Cell<usize>,
+    /// Of pool 0 if made with no pool at hand.
+    home: Home,
 }
 
 impl PoolNode for BlockHeader {
     fn next(&self) -> &Cell<*mut Self> { &self.next }
-    fn alloc_wk(&self) -> &Cell<usize> { &self.alloc_wk }
+    fn home(&self) -> Home { self.home }
 }
 
-/// `StaticPool` backed by the same `node_take`/`node_give` free-list
+/// `StaticPool` backed by the same `node_take`/`node_give_home` free-list
 /// core [`ReturnPool`] uses, instantiated with `BlockHeader` instead of a
 /// `Node<D>`. Each returned block is `header_layout.extend(payload_layout)`
 /// bytes; the header stays hidden before the pointer callers see.
 pub struct BlockPool<const THRESHOLD: usize = 16> {
+    id: u32,
     /// Combined `(BlockHeader, payload)` layout — what's actually allocated
     /// for a fresh block.
     block_layout: Layout,
@@ -643,6 +732,15 @@ unsafe impl<const THRESHOLD: usize> Send for BlockPool<THRESHOLD> {}
 unsafe impl<const THRESHOLD: usize> Sync for BlockPool<THRESHOLD> {}
 
 impl<const THRESHOLD: usize> BlockPool<THRESHOLD> {
+    /// The layout of a whole block, and the payload's offset in it.
+    #[inline]
+    fn block(payload_layout: Layout) -> (Layout, usize) {
+        let (block_layout, payload_offset) = Layout::new::<BlockHeader>()
+            .extend(payload_layout)
+            .expect("cmpth: BlockPool payload layout overflow");
+        (block_layout.pad_to_align(), payload_offset)
+    }
+
     #[inline]
     fn header_of(&self, payload: *mut u8) -> *mut BlockHeader {
         unsafe { payload.sub(self.payload_offset) as *mut BlockHeader }
@@ -653,45 +751,68 @@ impl<const THRESHOLD: usize> BlockPool<THRESHOLD> {
         unsafe { (header as *mut u8).add(self.payload_offset) }
     }
 
-    fn alloc_fresh(&self, wk_num: usize) -> *mut BlockHeader {
-        let raw = unsafe { std::alloc::alloc(self.block_layout) } as *mut BlockHeader;
+    fn alloc_fresh(block_layout: Layout, wk_num: usize, pool: u32) -> *mut BlockHeader {
+        let raw = unsafe { std::alloc::alloc(block_layout) } as *mut BlockHeader;
         if raw.is_null() {
-            std::alloc::handle_alloc_error(self.block_layout);
+            std::alloc::handle_alloc_error(block_layout);
         }
-        unsafe {
-            (*raw).next.set(null_mut());
-            (*raw).alloc_wk.set(wk_num);
-        }
+        unsafe { raw.write(BlockHeader { next: Cell::new(null_mut()), home: Home::new(pool, wk_num) }) };
         raw
+    }
+}
+
+impl<const THRESHOLD: usize> BlockPool<THRESHOLD> {
+    /// [`dealloc`](StaticPool::dealloc) of a block that is not worker
+    /// `cur_wk`'s own: of another worker, another pool or none.
+    #[cold]
+    #[inline(never)]
+    unsafe fn dealloc_away(&self, cur_wk: usize, header: *mut BlockHeader) {
+        if unsafe { (*header).home }.pool() == self.id {
+            unsafe { node_give_remote(&self.workers, &self.pro_arrays, cur_wk, header, THRESHOLD) };
+        } else {
+            unsafe { std::alloc::dealloc(header as *mut u8, self.block_layout) };
+        }
     }
 }
 
 impl<const THRESHOLD: usize> StaticPool for BlockPool<THRESHOLD> {
     fn new(num_workers: usize, payload_layout: Layout) -> Self {
         assert!(THRESHOLD >= 1, "BlockPool THRESHOLD must be >= 1");
-        let header_layout = Layout::new::<BlockHeader>();
-        let (block_layout, payload_offset) = header_layout
-            .extend(payload_layout)
-            .expect("cmpth: BlockPool payload layout overflow");
-        let block_layout = block_layout.pad_to_align();
+        let (block_layout, payload_offset) = Self::block(payload_layout);
 
         let (workers, pro_arrays) = new_workers_and_pro_arrays(num_workers);
 
-        BlockPool { block_layout, payload_offset, workers, pro_arrays }
+        BlockPool { id: new_pool_id(), block_layout, payload_offset, workers, pro_arrays }
     }
 
     #[inline]
     fn alloc(&self, wk_num: usize) -> *mut u8 {
         match node_take(&self.workers, wk_num) {
             Some(header) => self.payload_of(header),
-            None => self.payload_of(self.alloc_fresh(wk_num)),
+            None => self.payload_of(Self::alloc_fresh(self.block_layout, wk_num, self.id)),
         }
     }
 
     #[inline]
     unsafe fn dealloc(&self, cur_wk: usize, ptr: *mut u8) {
         let header = self.header_of(ptr);
-        unsafe { node_give(&self.workers, &self.pro_arrays, cur_wk, header, THRESHOLD) };
+        if !unsafe { node_give_home(&self.workers, self.id, cur_wk, header) } {
+            unsafe { self.dealloc_away(cur_wk, header) };
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_unpooled(layout: Layout) -> *mut u8 {
+        let (block_layout, payload_offset) = Self::block(layout);
+        unsafe { (Self::alloc_fresh(block_layout, 0, 0) as *mut u8).add(payload_offset) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn dealloc_unpooled(layout: Layout, ptr: *mut u8) {
+        let (block_layout, payload_offset) = Self::block(layout);
+        unsafe { std::alloc::dealloc(ptr.sub(payload_offset), block_layout) };
     }
 }
 
@@ -725,6 +846,20 @@ pub struct ThresholdPool<P: StaticPool> {
     inner: P,
 }
 
+/// Allocate a request too big for the pool.
+fn alloc_one_off(layout: Layout) -> *mut u8 {
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    ptr
+}
+
+#[inline]
+fn fits(layout: Layout, threshold: Layout) -> bool {
+    layout.size() <= threshold.size() && layout.align() <= threshold.align()
+}
+
 impl<P: StaticPool> DynamicPool for ThresholdPool<P> {
     fn new(num_workers: usize, threshold: Layout) -> Self {
         ThresholdPool { threshold, inner: P::new(num_workers, threshold) }
@@ -732,21 +867,25 @@ impl<P: StaticPool> DynamicPool for ThresholdPool<P> {
 
     #[inline]
     fn alloc(&self, wk_num: usize, layout: Layout) -> *mut u8 {
-        if layout.size() <= self.threshold.size() && layout.align() <= self.threshold.align() {
-            self.inner.alloc(wk_num)
-        } else {
-            let ptr = unsafe { std::alloc::alloc(layout) };
-            if ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            ptr
-        }
+        if fits(layout, self.threshold) { self.inner.alloc(wk_num) } else { alloc_one_off(layout) }
     }
 
     #[inline]
     unsafe fn dealloc(&self, wk_num: usize, ptr: *mut u8, layout: Layout) {
-        if layout.size() <= self.threshold.size() && layout.align() <= self.threshold.align() {
+        if fits(layout, self.threshold) {
             unsafe { self.inner.dealloc(wk_num, ptr) };
+        } else {
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+    }
+
+    fn alloc_unpooled(threshold: Layout, layout: Layout) -> *mut u8 {
+        if fits(layout, threshold) { P::alloc_unpooled(threshold) } else { alloc_one_off(layout) }
+    }
+
+    unsafe fn dealloc_unpooled(threshold: Layout, ptr: *mut u8, layout: Layout) {
+        if fits(layout, threshold) {
+            unsafe { P::dealloc_unpooled(threshold, ptr) };
         } else {
             unsafe { std::alloc::dealloc(ptr, layout) };
         }

@@ -97,7 +97,7 @@ impl<S: WorkerSystem + PoolSystem> Default for DutyTasks<S> {
 /// budgets) rather than adding a second, near-duplicate per-system
 /// constant; align 16 covers realistic recursive-`async fn` frames without
 /// needing its own knob either.
-pub(crate) fn recursion_pool_threshold<S: SchedulerSystem>() -> Layout {
+pub(crate) fn recursion_pool_threshold<S: PoolSystem>() -> Layout {
     Layout::from_size_align(S::ASYNC_POOL_SIZE, 16)
         .expect("cmpth: ASYNC_POOL_SIZE not a valid Layout size for align 16")
 }

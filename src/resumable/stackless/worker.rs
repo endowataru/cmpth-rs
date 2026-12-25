@@ -170,7 +170,7 @@ where
 
 /// Every descriptor is a `spawn_async` allocation, so always route it
 /// through `S::AsyncPool` (which itself decides pool-return vs. raw-free
-/// based on whether the descriptor's `Node` wrapper was marked oversized at
+/// based on whether the descriptor's `Node` wrapper was marked a one-off at
 /// allocation time).
 ///
 /// Bound: plain [`WorkerSystem`], `Desc` pinned directly (not via
