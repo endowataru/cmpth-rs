@@ -1,7 +1,7 @@
 //! The process's first `sleep` inside an [`cmpth::AsyncWaitingDuty`]'s run
-//! (its own test binary, so that nothing slept before): the run's segments
-//! run under the registry's lock, and registering the timers' duty there
-//! took that lock again and hung.
+//! (its own test binary, so that nothing slept before): it registers the
+//! timers' duty from inside a run, which hung while runs were made under
+//! the registry's lock.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

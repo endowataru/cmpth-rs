@@ -55,6 +55,10 @@ without a deprecation cycle (see README "Status").
     its own (`OsSystem`: the run blocks the keeper).
     `DutyService::register_sync_waiting_in` takes the `DutyTaskHost` that
     gives runs their stacks.
+  - Duties run outside the registry's lock, claimed one at a time.  A run
+    may register, request and drop duties, its own included (but for a
+    `SyncWaitingDuty`'s), and a slow run delays only its runner.  A duty
+    whose run panics never runs again; the others go on.
   - Periods with backoff, deadlines and touches are `PeriodicDuty`, built
     on these (`DutyService::duty` / `on_demand`,
     `WaitingDutySystem::waiting_duty` / `waiting_on_demand`, `DutyLike`).
