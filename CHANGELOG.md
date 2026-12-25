@@ -87,6 +87,8 @@ without a deprecation cycle (see README "Status").
 
 ### Fixed
 
+- Yielding tasks of different workers could take several times as long, in
+  some processes only: the workers' deferred queues shared a cache line.
 - A task may be joined, awaited or dropped from a task of another pool of
   the same system: its descriptor is freed instead of entering that pool's
   lists (an index out of bounds), and the joiner goes on in its own pool.

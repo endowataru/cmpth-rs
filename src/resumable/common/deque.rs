@@ -24,10 +24,19 @@ pub use crate::traits::component::run_queue::{RunQueueStealer, Steal, WorkerRunQ
 // long time. Guarded by the same "atomic flag in front of a lock" pattern
 // `StealPathQueue` (`external_queue.rs`) uses, so the common empty case
 // never touches the lock.
+//
+// On cache lines of its own (128 bytes on Apple silicon): a yielding worker
+// writes here at every turn, and the workers' queues are allocated one after
+// another.
+#[repr(align(128))]
 struct Deferred<T: Send> {
     non_empty: AtomicBool,
     q: SpinLock<VecDeque<T>>,
 }
+
+/// Initial capacity of [`Deferred`]: enough to keep the slots of two workers
+/// apart as well.
+const DEFERRED_CAP: usize = 64;
 
 impl<T: Send> Deferred<T> {
     fn push(&self, v: T) {
@@ -84,7 +93,7 @@ impl<T: Send> Default for HybridRunQueue<T> {
         HybridRunQueue {
             main: UnsafeCell::new(main),
             main_stealer,
-            deferred: Arc::new(Deferred { non_empty: AtomicBool::new(false), q: SpinLock::new(VecDeque::new()) }),
+            deferred: Arc::new(Deferred { non_empty: AtomicBool::new(false), q: SpinLock::new(VecDeque::with_capacity(DEFERRED_CAP)) }),
         }
     }
 }
