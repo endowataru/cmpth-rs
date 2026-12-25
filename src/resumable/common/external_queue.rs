@@ -97,6 +97,20 @@ pub trait ExternalQueue<S: PoolSystem>: ExternalWakeQueue<S::Desc> + Default + S
     /// Ask a running [`run_service`](Self::run_service) call to return.
     /// Default: no-op.
     fn stop_service(&self) {}
+
+    /// [`set_wake_hook`](ExternalWakeQueue::set_wake_hook) of the duty
+    /// keeper's home pool: called at every push, whatever the queue does
+    /// in an ordinary pool.  Set once, before any push, and instead of the
+    /// ordinary hook.  A queue with [`NEEDS_SERVICE`](Self::NEEDS_SERVICE)
+    /// must implement this and [`home_pop`](Self::home_pop) itself.
+    fn set_home_hook(&self, hook: WakeHook) {
+        self.set_wake_hook(hook);
+    }
+
+    /// [`try_pop`](Self::try_pop) in the home pool, which runs no service.
+    fn home_pop(&self) -> Option<SuspendedTaskToken<S::Desc>> {
+        self.try_pop()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -170,17 +184,22 @@ impl<S: PoolSystem> ExternalQueue<S> for StealPathQueue<S::Desc> {
 pub struct PollerUltQueue<D: crate::resumable::common::desc::TaskDescCore> {
     inner: Mutex<Vec<SuspendedTaskToken<D>>>,
     stop: AtomicBool,
+    /// Set in the duty keeper's home pool only.
+    home: OnceLock<WakeHook>,
 }
 
 impl<D: crate::resumable::common::desc::TaskDescCore> Default for PollerUltQueue<D> {
     fn default() -> Self {
-        PollerUltQueue { inner: Mutex::new(Vec::new()), stop: AtomicBool::new(false) }
+        PollerUltQueue { inner: Mutex::new(Vec::new()), stop: AtomicBool::new(false), home: OnceLock::new() }
     }
 }
 
 impl<D: crate::resumable::common::desc::TaskDescCore> ExternalWakeQueue<D> for PollerUltQueue<D> {
     fn push(&self, cont: SuspendedTaskToken<D>) {
         self.inner.lock().unwrap().push(cont);
+        if let Some(h) = self.home.get() {
+            h.fire();
+        }
     }
 
     // The poller ULT is always running on some worker and forwards through
@@ -219,5 +238,13 @@ where
 
     fn stop_service(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    fn set_home_hook(&self, hook: WakeHook) {
+        let _ = self.home.set(hook);
+    }
+
+    fn home_pop(&self) -> Option<SuspendedTaskToken<S::Desc>> {
+        self.inner.lock().unwrap().pop()
     }
 }

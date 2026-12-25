@@ -65,9 +65,9 @@ fn waiting_duty_suspends() {
 }
 
 /// The waiting duty's task waits for a lock that a task of the program's
-/// pool holds: its run is a task of that pool (or, if the keeper is
-/// seated elsewhere, of a pool of its own), and the unlock resumes it
-/// there.  It must finish, with the lock taken.
+/// pool holds: its run is a task of the keeper's home, and the unlock, on
+/// a worker of the program's pool, resumes it there.  It must finish, with
+/// the lock taken.
 #[test]
 fn waiting_duty_takes_a_pool_lock() {
     use cmpth::{SpawnableStackfulTaskSystem, StackfulBuilder, StackfulInitSystem};
@@ -127,7 +127,7 @@ fn waiting_duty_takes_a_pool_lock() {
 
 static OWN: cmpth::DutyRegistry = cmpth::DutyRegistry::new(cmpth::DutyOptions::DEFAULT);
 
-/// A registry of this test's own: its keeper sits in this test's pool.
+/// A registry of this test's own.
 pub struct OwnDuties;
 impl cmpth::DutyDomain for OwnDuties {
     type Clock = cmpth::StdClock;
@@ -146,8 +146,7 @@ cmpth::impl_with_defaults! {
 
 /// Two waiting duties wait at once: registered in a pool whose workers
 /// are busy yielding, each run sleeps 50 ms, and both end well before 100
-/// ms: they are tasks of the pool.  The pool shuts down only once they
-/// ended.
+/// ms.  The pool does not wait for them.
 #[test]
 fn waiting_duties_wait_at_once() {
     use cmpth::{SpawnableStackfulTaskSystem, StackfulBuilder, StackfulInitSystem};
@@ -183,9 +182,11 @@ fn waiting_duties_wait_at_once() {
         }
         (t0, a, b)
     });
-    // The pool waited for both runs.
+    while ends.lock().unwrap().len() < 2 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the runs never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let ends = ends.lock().unwrap().clone();
-    assert_eq!(ends.len(), 2, "the pool shut down before its duty tasks ended");
     let e = *ends.iter().max().unwrap() - t0;
     assert!(e < Duration::from_millis(95), "two 50 ms waits took {e:?}: one after the other");
     let (sa, sb) = (a.stats(), b.stats());
@@ -275,11 +276,10 @@ cmpth::impl_with_defaults! {
     }
 }
 
-/// The pool's only worker computes and never yields: the keeper, in its
-/// seat in the pool, starts the waiting duties' runs and resumes them, and
-/// both wait at once.
+/// The pool's only worker computes and never yields: the keeper starts the
+/// waiting duties' runs and resumes them, and both wait at once.
 #[test]
-fn seated_keeper_runs_duty_tasks() {
+fn keeper_runs_waiting_duties() {
     use cmpth::{StackfulBuilder, StackfulInitSystem};
     type OD = <Own2 as DutySystem>::Duties;
     let ends = Arc::new(std::sync::Mutex::new(Vec::new()));

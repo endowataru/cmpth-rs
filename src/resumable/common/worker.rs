@@ -296,10 +296,9 @@ pub struct UltWorker<S: WorkerSystem + PoolSystem> {
     /// (`resumable/stackless/worker.rs`) and `yield_now`'s blanket impl
     /// (`resumable/stackless/system.rs`).
     pub(crate) yield_requested: Cell<bool>,
-    /// The pool's keeper seat: a worker that runs only duty tasks (from
-    /// the pool's duty queue and its own run queue), never steals, and
-    /// sends every task it wakes to a queue.
-    pub(crate) duty_seat: bool,
+    /// The worker of the duty keeper's home pool: it goes back to the
+    /// keeper at every switch, and sends every task it wakes to a queue.
+    pub(crate) home: bool,
 }
 
 // `Cell` fields are only accessed by the owning base thread; `deque` is
@@ -320,13 +319,13 @@ impl<S: WorkerSystem + PoolSystem> UltWorker<S> {
             shared: Cell::new(ptr::null()),
             polling_async: Cell::new(ptr::null_mut()),
             yield_requested: Cell::new(false),
-            duty_seat: false,
+            home: false,
         }
     }
 
-    /// The pool's keeper seat (see `duty_seat`).
-    pub(crate) fn new_duty_seat(num: usize) -> Self {
-        UltWorker { duty_seat: true, ..UltWorker::new(num) }
+    /// The worker of the duty keeper's home pool (see `home`).
+    pub(crate) fn new_home() -> Self {
+        UltWorker { home: true, ..UltWorker::new(0) }
     }
 
     pub(crate) fn root_desc(&self) -> &S::Desc {
@@ -413,8 +412,10 @@ impl<S: WorkerSystem + PoolSystem> UltWorker<S> {
         // this worker belongs to (same contract as `shared` above).
         let sched = unsafe { &*sched };
         self.core.bind(&sched.pool);
-        crate::resumable::common::external_queue::ExternalWakeQueue::<S::Desc>::set_wake_hook(&sched.external_queue, sched.pool.wake_hook());
-        crate::resumable::common::external_queue::ExternalWakeQueue::<S::Desc>::set_wake_hook(&sched.duty.queue, duty_wake_hook::<S>(sched));
+        // (A home's queue has the keeper's hook.)
+        if !self.home {
+            crate::resumable::common::external_queue::ExternalWakeQueue::<S::Desc>::set_wake_hook(&sched.external_queue, sched.pool.wake_hook());
+        }
     }
 
     /// The one component a task-creation path needs out of the scheduler:
@@ -537,7 +538,10 @@ impl<S: WorkerSystem + PoolSystem> LocalQueue<S> for UltWorker<S> {
 
     #[inline]
     fn after_yield(&self) {
-        self.core.after_yield();
+        // (The keeper runs the duties in its own loop.)
+        if !self.home {
+            self.core.after_yield();
+        }
     }
 
     #[inline]
@@ -574,8 +578,8 @@ impl<S: WorkerSystem<Worker = UltWorker<S>> + PoolSystem> WorkerOps<S> for UltWo
     }
 
     fn pool_id(&self) -> *const () {
-        // The keeper seat is of no pool for wakes: they all go to queues.
-        if self.duty_seat {
+        // The keeper is of no pool for wakes: they all go to queues.
+        if self.home {
             return self as *const Self as *const ();
         }
         UltWorker::external_queue(self) as *const S::ExternalQueue as *const ()
@@ -625,23 +629,4 @@ where
     S: WorkerSystem<Worker = UltWorker<S>> + PoolSystem,
 {
     UltWorker::<S>::current()
-}
-
-/// The hook of a pool's duty queue: a duty task was woken (or started).
-/// Idle workers take it at once; the keeper in its seat after its cost.
-fn duty_wake_hook<S: WorkerSystem + PoolSystem>(sched: &Scheduler<S>) -> crate::resumable::common::external_queue::WakeHook {
-    fn fire<S: WorkerSystem + PoolSystem>(p: *const ()) {
-        use crate::resumable::common::duty::DutyDomain;
-        use crate::traits::component::idle::IdlePolicy;
-        // SAFETY: see `WakeHook::new`'s contract; `p` is a `Scheduler<S>`.
-        let sched = unsafe { &*(p as *const Scheduler<S>) };
-        sched.pool.idle.new_work();
-        let now = crate::resumable::common::duty::now_ns();
-        sched.duty.ready_at.fetch_min(now, std::sync::atomic::Ordering::Relaxed);
-        if let Some(r) = <S::Duties as DutyDomain>::served() {
-            r.wake_keeper_by(now.saturating_add(crate::resumable::common::duty::ns(r.options().keeper_cost)));
-        }
-    }
-    // SAFETY: the scheduler is `Sync` and outlives its duty queue.
-    unsafe { crate::resumable::common::external_queue::WakeHook::new(sched as *const Scheduler<S> as *const (), fire::<S>) }
 }

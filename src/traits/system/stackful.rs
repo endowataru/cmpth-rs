@@ -60,21 +60,6 @@ pub trait StackfulInitSystem: TaskSystem {
 
     /// Start building a configuration for this system.
     fn builder() -> Self::Builder;
-
-    /// Start `job` as a task of the pool the calling thread works for,
-    /// set apart for duties: woken, it goes to the pool's duty queue,
-    /// which idle workers and the duty keeper's seat take from, and the
-    /// pool shuts down only once it ended.  `Err(job)` if this thread
-    /// works for no pool of the system that takes duty tasks.
-    fn start_duty_task(job: crate::traits::component::duty::DutyJob) -> Result<(), crate::traits::component::duty::DutyJob> {
-        Err(job)
-    }
-
-    /// Whether the calling thread works for a pool of this system (as a
-    /// worker, or as the duty keeper in its seat).
-    fn on_worker() -> bool {
-        false
-    }
 }
 
 /// Accumulates configuration for a [`StackfulInitSystem`] before bringing up
@@ -88,14 +73,6 @@ pub trait StackfulBuilder<S: StackfulInitSystem>: Sized {
     /// Set the per-task ULT stack size in bytes. Defaults to the system's
     /// `STACK_SIZE` associated const if never called.
     fn stack_size(self, bytes: usize) -> Self;
-
-    /// Whether the pool takes duty tasks and offers the duty keeper a seat
-    /// (see [`StackfulInitSystem::start_duty_task`]); default true.  Off
-    /// for a pool that exists for one task only, such as the one a thread
-    /// that works for no pool runs a waiting duty's run on.
-    fn duty_tasks(self, _on: bool) -> Self {
-        self
-    }
 
     /// Standalone init: start the worker pool, then return. Everything the
     /// caller does *after* this call — including the call's own return —

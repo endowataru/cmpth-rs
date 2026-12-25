@@ -168,12 +168,16 @@ where
 
     #[inline(always)]
     fn local(&self) -> Option<Self::Item> {
+        // The keeper: back to it at every switch.
+        if self.wk.home {
+            return None;
+        }
         self.wk.core.deque.try_pop().map(Into::into)
     }
 
     #[inline(always)]
     fn steal(&self) -> Steal<Self::Item> {
-        if self.wk.duty_seat {
+        if self.wk.home {
             return Steal::Empty;
         }
         match LocalQueue::try_steal(self.wk) {
@@ -186,13 +190,10 @@ where
     #[inline(always)]
     fn external(&self) -> Option<Self::Item> {
         use crate::resumable::common::external_queue::ExternalQueue;
-        let sched = self.wk.shared();
-        if !self.wk.duty_seat {
-            if let Some(c) = ExternalQueue::try_pop(&sched.external_queue) {
-                return Some(c);
-            }
+        if self.wk.home {
+            return None;
         }
-        ExternalQueue::try_pop(&sched.duty.queue)
+        ExternalQueue::try_pop(&self.wk.shared().external_queue)
     }
 }
 

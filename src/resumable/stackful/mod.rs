@@ -2,7 +2,7 @@
 
 pub mod context;
 pub mod desc;
-pub(crate) mod duty_seat;
+pub(crate) mod duty_home;
 pub mod init;
 pub mod suspended;
 pub mod sync;

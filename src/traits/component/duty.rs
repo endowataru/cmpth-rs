@@ -37,14 +37,13 @@
 //! Runs of one duty never overlap.
 //!
 //! A run may register, request and drop duties.  Dropping one waits for its
-//! run in progress, except the dropping run itself: a [`Duty`] may drop its
-//! own handle and then ends as usual, and an [`AsyncWaitingDuty`]'s run
-//! that does ends at its next pending wait (a [`SyncWaitingDuty`] must not:
-//! it would wait for itself).  So a run must not drop a duty whose run may
-//! be waiting for it.  No runner calls a duty's code once its drop returned
-//! (a request still in progress may ask `num_blocked`), but what it captured
-//! may be freed a little later, by another thread.  A
-//! duty whose run panics never runs again; the others go on.
+//! run in progress, except the dropping run itself, which then ends as
+//! usual (but an [`AsyncWaitingDuty`]'s at its next pending wait).  So a
+//! run must not drop a duty whose run may be waiting for it.  No runner
+//! calls a duty's code once its drop returned (a request still in progress
+//! may ask `num_blocked`), but what it captured may be freed a little
+//! later, by another thread.  A duty whose run panics never runs again; the
+//! others go on.
 //!
 //! [`PeriodicDuty`] builds the common shapes on that core: an obligation
 //! to run every period with backoff ([`DutyService::duty`]), deadlines and
@@ -202,37 +201,53 @@ impl<T: Copy + Send + 'static, F: FnMut(T) -> Option<T> + Send + 'static> SyncWa
 /// to go on a stack of its own.
 pub type DutyJob = Box<dyn FnOnce() + Send>;
 
-/// Where the runs of a [`SyncWaitingDuty`] get a stack of their own: a
-/// system's pool, given by the system
+/// Where the runs of a [`SyncWaitingDuty`] get a stack of their own, given
+/// by the system
 /// ([`WaitingDutySystem::register_sync_waiting`](crate::traits::WaitingDutySystem::register_sync_waiting)).
 pub trait DutyTaskHost: Send + Sync + 'static {
-    /// Start `job` as a task of the pool the calling thread works for (it
-    /// runs later, on any of that pool's workers), or give it back if this
-    /// thread works for no such pool.
-    fn start(&self, job: DutyJob) -> Result<(), DutyJob>;
+    /// On the service's thread: start `job` on a stack of its own, without
+    /// waiting for it.  The next job comes only once this one ended.
+    fn start(&self, job: DutyJob);
 
-    /// Run `job` to its end on a stack of its own, blocking this thread:
-    /// for a thread that works for no pool.  Gives it back if it cannot
-    /// here (this thread works for a pool that does not take it).
-    fn run_blocking(&self, job: DutyJob) -> Result<(), DutyJob> {
-        job();
-        Ok(())
-    }
+    /// Identifies the caller among the running tasks (or threads) of this
+    /// host's kind; 0 if it is none.  A run that drops its own duty is told
+    /// by it.
+    fn current(&self) -> usize;
 
-    /// Let others run while this thread waits for a run to end (a run on
-    /// the calling worker's own pool needs that worker).
+    /// Let others run while the caller waits for a run to end.
     fn yield_now(&self) {
         std::thread::yield_now()
     }
 }
 
-/// The host of a [`SyncWaitingDuty`] registered without one: every run
-/// blocks the service's thread.
-pub struct BlockingHost;
+/// The host of a [`SyncWaitingDuty`] registered without a system, or on
+/// [`OsSystem`](crate::OsSystem): one OS thread per duty, gone with it.
+pub struct ThreadHost {
+    // (`Sender` is `Sync` only since Rust 1.72; only the service sends.)
+    jobs: std::sync::Mutex<std::sync::mpsc::Sender<DutyJob>>,
+}
 
-impl DutyTaskHost for BlockingHost {
-    fn start(&self, job: DutyJob) -> Result<(), DutyJob> {
-        Err(job)
+impl ThreadHost {
+    /// Start the thread here, where the caller sees it fail.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<DutyJob>();
+        std::thread::Builder::new()
+            .name("cmpth-duty".into())
+            .spawn(move || rx.into_iter().for_each(|job| job()))
+            .expect("cmpth: cannot start a waiting duty's thread");
+        ThreadHost { jobs: std::sync::Mutex::new(tx) }
+    }
+}
+
+impl DutyTaskHost for ThreadHost {
+    fn start(&self, job: DutyJob) {
+        self.jobs.lock().unwrap().send(job).expect("cmpth: a waiting duty's thread is gone");
+    }
+
+    fn current(&self) -> usize {
+        thread_local!(static ME: u8 = const { 0 });
+        ME.with(|m| m as *const u8 as usize)
     }
 }
 
@@ -247,13 +262,13 @@ pub trait DutyService: Send + Sync + 'static {
     /// returns.
     fn register(first: Option<TimeOf<Self>>, duty: impl Duty<Time = TimeOf<Self>>) -> Self::Handle;
 
-    /// Register a duty whose run may wait.  Here it runs only on the
-    /// service's own threads, blocking one meanwhile; code on a system
+    /// Register a duty whose run may wait.  Here it runs on an OS thread of
+    /// its own ([`ThreadHost`]), blocking it meanwhile; code on a system
     /// registers it through
     /// [`WaitingDutySystem::register_sync_waiting`](crate::traits::WaitingDutySystem::register_sync_waiting)
     /// instead, which gives the run a stack of its own.
     fn register_sync_waiting(first: Option<TimeOf<Self>>, duty: impl SyncWaitingDuty<Time = TimeOf<Self>>) -> Self::Handle {
-        Self::register_sync_waiting_in(first, duty, BlockingHost)
+        Self::register_sync_waiting_in(first, duty, ThreadHost::new())
     }
 
     /// [`register_sync_waiting`](Self::register_sync_waiting), its runs
