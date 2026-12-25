@@ -31,9 +31,15 @@
 //! Busy workers never check, and neither does a worker between two tasks
 //! (fork-join code hits the idle loop between tasks): the scheduler's paths
 //! are unchanged up to the policy's yield, where a process without duties
-//! pays one relaxed load.  All runs but a [`SyncWaitingDuty`]'s are under
-//! one lock, so a dropped duty never runs again, and one duty's runs never
-//! overlap.
+//! pays one relaxed load.
+//!
+//! No duty runs under the registry's lock, which only guards the list: a
+//! runner picks the ready duties under it, then claims and runs them one
+//! at a time without it.  So a run may register, request and drop duties
+//! (its own too), and a slow one delays nobody but its runner.  The claim
+//! (one atomic word per duty) keeps one duty's runs from overlapping, and a
+//! drop waits for a run in progress, so a dropped duty never runs again.
+//! A duty that panics runs no more; the others go on.
 //!
 //! Times inside are nanoseconds since the first use; a [`RegistryClock`]
 //! converts its own times to that scale.
@@ -44,13 +50,13 @@
 //! one, a domain of one's own a `static` registry, and [`NoDuties`] the
 //! process-wide one without serving it.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -91,8 +97,8 @@ impl RegistryClock for StdClock {
 
 /// A duty's work on the registry's nanoseconds.
 trait Work: Send + Sync {
-    /// One run (or, for a future, one segment of it).  Called only under
-    /// the registry's lock, or with `running` set for a waiting duty.
+    /// One run (or, for a future, one segment of it).  Called only by the
+    /// runner that claimed the duty.
     fn step(&self, now: u64, cx: &mut Context<'_>) -> Poll<Option<u64>>;
     fn num_blocked(&self) -> u32;
 }
@@ -134,12 +140,12 @@ struct AsyncWork<C, D> {
     _c: PhantomData<fn() -> C>,
 }
 
-// SAFETY: `fut` is only touched under the registry's lock.
+// SAFETY: `fut` is only touched by the runner that claimed the duty.
 unsafe impl<C, D: Send + Sync> Sync for AsyncWork<C, D> {}
 
 impl<C: RegistryClock, D: AsyncWaitingDuty<Time = C::Time>> Work for AsyncWork<C, D> {
     fn step(&self, now: u64, cx: &mut Context<'_>) -> Poll<Option<u64>> {
-        // SAFETY: under the registry's lock, so never two at once.
+        // SAFETY: the duty is claimed, so never two at once.
         let slot = unsafe { &mut *self.fut.get() };
         let fut = slot.get_or_insert_with(|| {
             let f = Arc::clone(&self.duty).run(C::from_ns(now));
@@ -173,18 +179,24 @@ impl std::task::Wake for DutyWaker {
     }
 }
 
+/// A runner has claimed the duty: it runs, or is about to.
+const RUNNING: u8 = 1;
+/// Someone planned without the duty because it was [`RUNNING`]: its
+/// runner replans it when it is done.
+const MISSED: u8 = 2;
+/// Dropped, or its run panicked: never runs again.
+const DEAD: u8 = 4;
+
 struct Inner {
     home: &'static DutyRegistry,
     work: Box<dyn Work>,
     /// Whether `work` reports who is blocked on it
     /// ([`DutyBase::HAS_NUM_BLOCKED`]).
     pulls: bool,
-    /// Its run may wait ([`SyncWaitingDuty`]): the keeper runs it outside
-    /// the registry's lock ...
+    /// Its run may wait ([`SyncWaitingDuty`]): it needs a stack of its own.
     waits: bool,
-    /// ... flagged here from its start to its end (set under the lock),
-    /// so that it does not start twice and a drop waits for the run to end.
-    running: AtomicBool,
+    /// [`RUNNING`], [`MISSED`] and [`DEAD`].
+    state: AtomicU8,
     /// Where its runs get a stack of their own.
     host: Option<Box<dyn DutyTaskHost>>,
     /// An [`AsyncWaitingDuty`]'s run is suspended: it becomes runnable
@@ -224,12 +236,43 @@ impl Inner {
         if self.pulled() != 0 && !self.pending.load(Ordering::Relaxed) { ready.min(self.last.load(Ordering::Relaxed)) } else { ready }
     }
 
+    /// Take the right to run it, unless someone has it or it is dead.
+    fn claim(&self) -> bool {
+        let old = self.state.fetch_or(RUNNING, Ordering::AcqRel);
+        if old & (RUNNING | DEAD) == DEAD {
+            self.state.fetch_and(!RUNNING, Ordering::Release);
+        }
+        old & (RUNNING | DEAD) == 0
+    }
+
+    /// Give the claim back.
+    fn release(&self) {
+        let old = self.state.fetch_and(!(RUNNING | MISSED), Ordering::AcqRel);
+        self.home.half_due.fetch_min(self.half_due(), Ordering::Relaxed);
+        if old & MISSED != 0 {
+            replan(self);
+        }
+    }
+
+    /// For someone who plans: whether to leave it out.  If it is claimed,
+    /// its runner is told to replan it, so whatever was requested before
+    /// this call is seen by us or by the runner.
+    fn left_out(&self) -> bool {
+        let mut s = self.state.load(Ordering::Acquire);
+        if s & RUNNING != 0 {
+            s = self.state.fetch_or(MISSED, Ordering::AcqRel);
+        }
+        s & (RUNNING | DEAD) != 0
+    }
+
+    /// [`due_time`](Self::due_time), or `NEVER` if it cannot start now.
+    fn due(&self) -> u64 {
+        if self.left_out() { NEVER } else { self.due_time() }
+    }
+
     /// When the keeper should run it: once the blocked parties' lost time
     /// since it became ready exceeds the poll's and the keeper's cost.
-    fn due(&self) -> u64 {
-        if self.running.load(Ordering::Relaxed) {
-            return NEVER;
-        }
+    fn due_time(&self) -> u64 {
         let ready = self.ready();
         if ready == NEVER {
             return NEVER;
@@ -244,10 +287,7 @@ impl Inner {
 
     /// When a worker that loses nothing by it may run it.
     fn half_due(&self) -> u64 {
-        if self.running.load(Ordering::Relaxed) {
-            return NEVER;
-        }
-        self.ready()
+        if self.left_out() { NEVER } else { self.ready() }
     }
 
     /// Blocked parties per nanosecond of cost, scaled: the order idle
@@ -257,7 +297,8 @@ impl Inner {
     }
 
     fn request(&self, at: u64) {
-        self.ready.fetch_min(at, Ordering::Relaxed);
+        // Release: a run that takes the request sees what led to it.
+        self.ready.fetch_min(at, Ordering::Release);
         replan(self);
     }
 }
@@ -328,14 +369,53 @@ impl<C> Drop for DutyHandle<C> {
             home.pulls.fetch_sub(1, Ordering::Relaxed);
         }
         drop(reg);
-        // A waiting duty's run in progress: none after the drop returns.
+        // No run starts from here on; wait for one in progress, unless it
+        // is what drops the duty.
+        let old = self.0.state.fetch_or(DEAD, Ordering::AcqRel);
+        if old & RUNNING == 0 || Frame::runs_here(&self.0) {
+            return;
+        }
         // (The run may need this very worker: yield the way its host says.)
-        while self.0.running.load(Ordering::Acquire) {
+        while self.0.state.load(Ordering::Acquire) & RUNNING != 0 {
             match &self.0.host {
                 Some(h) => h.yield_now(),
                 None => std::thread::yield_now(),
             }
         }
+    }
+}
+
+/// The duties in the middle of a step on this thread, innermost first
+/// (a step does not suspend, so it stays on its thread; a
+/// [`SyncWaitingDuty`]'s run may, and is not recorded).
+struct Frame {
+    duty: *const Inner,
+    outer: *const Frame,
+}
+
+thread_local! {
+    static FRAMES: Cell<*const Frame> = const { Cell::new(std::ptr::null()) };
+}
+
+impl Frame {
+    /// Never inlined: a caller on a task must not keep the address of
+    /// another thread's cell.
+    #[inline(never)]
+    fn swap(f: *const Frame) -> *const Frame {
+        FRAMES.replace(f)
+    }
+
+    #[inline(never)]
+    fn runs_here(d: &Arc<Inner>) -> bool {
+        let mut f = FRAMES.get();
+        // SAFETY: frames live on this thread's stack until their steps end.
+        while let Some(x) = unsafe { f.as_ref() } {
+            if std::ptr::eq(x.duty, Arc::as_ptr(d)) {
+                return true;
+            }
+            f = x.outer;
+        }
+        false
     }
 }
 
@@ -474,7 +554,6 @@ impl DutyRegistry {
     /// [`DutyService::register`] in this registry, on clock `C`.
     pub fn register<C: RegistryClock, D: Duty<Time = C::Time>>(&'static self, first: Option<C::Time>, duty: D) -> DutyHandle<C> {
         let w = RunWork::<C, _>(Plain(duty), PhantomData);
-        timers();
         DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::Plain), PhantomData)
     }
 
@@ -487,7 +566,6 @@ impl DutyRegistry {
         host: impl DutyTaskHost,
     ) -> DutyHandle<C> {
         let w = RunWork::<C, _>(Waiting(duty), PhantomData);
-        timers();
         let i = self.register_full(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::SyncWaiting, Some(Box::new(host)));
         DutyHandle(i, PhantomData)
     }
@@ -499,14 +577,7 @@ impl DutyRegistry {
         first: Option<C::Time>,
         duty: D,
     ) -> DutyHandle<C> {
-        // Its segments run under the registry's lock (on an idle worker or
-        // the keeper).  A first `sleep` there registered the timers' duty,
-        // which takes that lock again and hung: register it now.
-        timers();
         let w = AsyncWork::<C, D> { duty: Arc::new(duty), fut: UnsafeCell::new(None), _c: PhantomData };
-        // A run may sleep, under a registry's lock: the timers' duty must
-        // not be registered then (that takes the process-wide one's lock).
-        timers();
         DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::AsyncWaiting), PhantomData)
     }
 
@@ -528,7 +599,7 @@ impl DutyRegistry {
             work,
             pulls,
             waits: kind == Kind::SyncWaiting,
-            running: AtomicBool::new(false),
+            state: AtomicU8::new(0),
             host,
             pending: AtomicBool::new(false),
             waker: (kind == Kind::AsyncWaiting).then(|| Waker::from(Arc::new(DutyWaker(me.clone())))),
@@ -666,59 +737,96 @@ fn replan(i: &Inner) {
     }
 }
 
-/// Run `d` (registry lock held, or `d.running` set for a waiting duty)
-/// and plan its next run.  A request made before the run starts is
-/// cleared with the plan: the run satisfies it.  One made during the run
-/// stays, and so does a wake of a future's run during its segment.
+/// Run `d`, claimed by the caller, and plan its next run.  A request made
+/// before the run starts is cleared with the plan: the run satisfies it.
+/// One made during the run stays, and so does a wake of a future's run
+/// during its segment.  If the run panics (the panic hook has reported it),
+/// the duty is dead: its runner may be the keeper or an unrelated task's
+/// worker, so the panic goes no further.
 fn run(d: &Inner, by_keeper: bool) {
-    d.ready.store(NEVER, Ordering::Relaxed);
+    d.ready.swap(NEVER, Ordering::AcqRel);
     let t0 = now_ns();
-    let step = match &d.waker {
-        Some(w) => d.work.step(t0, &mut Context::from_waker(w)),
-        None => d.work.step(t0, &mut Context::from_waker(Waker::noop())),
-    };
+    let waker = d.waker.as_ref().unwrap_or(Waker::noop());
+    let step = || d.work.step(t0, &mut Context::from_waker(waker));
+    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if d.waits {
+            return step();
+        }
+        let mut f = Frame { duty: d, outer: std::ptr::null() };
+        f.outer = Frame::swap(&f);
+        struct Leave(*const Frame);
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                Frame::swap(self.0);
+            }
+        }
+        let _leave = Leave(f.outer);
+        step()
+    }));
     let t1 = now_ns();
     let c = t1.saturating_sub(t0);
     let avg = d.cost.load(Ordering::Relaxed);
     d.cost.store((avg * 7 + c) / 8, Ordering::Relaxed);
     match step {
-        Poll::Ready(next) => {
+        Ok(Poll::Ready(next)) => {
             d.pending.store(false, Ordering::Relaxed);
             d.last.store(t1, Ordering::Relaxed);
             if let Some(t) = next {
                 d.ready.fetch_min(t, Ordering::Relaxed);
             }
         }
-        Poll::Pending => d.pending.store(true, Ordering::Relaxed),
+        Ok(Poll::Pending) => d.pending.store(true, Ordering::Relaxed),
+        Err(_) => {
+            d.state.fetch_or(DEAD, Ordering::Relaxed);
+        }
     }
     let c = if by_keeper { &d.keeper_polls } else { &d.worker_polls };
     c.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Start a run of the waiting duty `d`, `d.running` set: as a task of the
+/// Claim `d`, which was ready a moment ago, and run it if it still is
+/// (another runner may have been faster).
+fn run_ready(d: &Inner, by_keeper: bool) {
+    if !d.claim() {
+        return;
+    }
+    let ready = if by_keeper { d.due_time() } else { d.ready() };
+    if now_ns() >= ready {
+        run(d, by_keeper);
+    }
+    d.release();
+}
+
+/// Claim the waiting duty `d` and start a run of it: as a task of the
 /// pool the calling thread works for (a worker, or the keeper in its
 /// seat), else, if `may_block`, on a stack of its own on this thread
-/// until it ends.  Returns whether it started; if not, `running` is
-/// cleared again.
-fn start_sync(d: &Arc<Inner>, by_keeper: bool, may_block: bool) -> bool {
+/// until it ends.  If the pool does not take it, the duty stays ready, from
+/// `retry` on.
+fn start_ready(d: &Arc<Inner>, by_keeper: bool, may_block: bool, retry: impl Fn(u64) -> u64) {
+    if !d.claim() {
+        return;
+    }
+    if now_ns() < d.ready() {
+        return d.release();
+    }
     let host = d.host.as_deref().expect("a waiting duty has a host");
     let d2 = Arc::clone(d);
     let job: DutyJob = Box::new(move || {
         run(&d2, by_keeper);
-        d2.running.store(false, Ordering::Release);
-        replan(&d2);
+        d2.release();
     });
     let job = match host.start(job) {
-        Ok(()) => return true,
+        Ok(()) => return,
         Err(job) if may_block => match host.run_blocking(job) {
-            Ok(()) => return true,
+            Ok(()) => return,
             Err(job) => job,
         },
         Err(job) => job,
     };
     drop(job);
-    d.running.store(false, Ordering::Release);
-    false
+    let ready = d.ready.swap(NEVER, Ordering::AcqRel);
+    d.ready.fetch_min(retry(ready), Ordering::Release);
+    d.release();
 }
 
 /// A pool's seat for the keeper: sitting in it, the keeper is a worker of
@@ -822,6 +930,7 @@ impl DutyRegistry {
         // due time it stored.
         self.planned.store(NEVER, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::SeqCst);
+        let mut plain = Vec::new();
         let mut waiting = Vec::new();
         let mut tasks = false;
         let (next, pulled) = {
@@ -832,21 +941,18 @@ impl DutyRegistry {
             let (mut mine, mut any, mut pulled) = (NEVER, NEVER, false);
             for d in reg.iter() {
                 if d.waits {
-                    // Start it once ready, after the lock.
                     let ready = d.half_due();
                     if now >= ready {
-                        d.running.store(true, Ordering::Relaxed);
-                        d.ready.store(NEVER, Ordering::Relaxed);
                         waiting.push(Arc::clone(d));
                     } else {
                         mine = mine.min(ready);
                     }
                     continue;
                 }
-                let mut due = d.due();
+                let due = d.due();
                 if now >= due {
-                    run(d, true);
-                    due = d.due();
+                    plain.push(Arc::clone(d));
+                    continue;
                 }
                 pulled |= d.pulled() != 0;
                 any = any.min(due);
@@ -868,25 +974,31 @@ impl DutyRegistry {
                 // Covered: look again only if the worker fails to renew.
                 any = until.saturating_add(TIMED_SLACK);
             }
-            let next = if waiting.is_empty() && !tasks { mine.min(any) } else { 0 };
+            let busy = tasks || !plain.is_empty() || !waiting.is_empty();
+            let next = if busy { 0 } else { mine.min(any) };
             self.planned.store(next, Ordering::Relaxed);
             (next, pulled)
         };
+        // Without the lock.  The next round plans again.
+        for d in &plain {
+            run_ready(d, true);
+        }
         if !waiting.is_empty() || tasks {
             for d in &waiting {
-                // Not started: the keeper sits in a pool of the duty's
+                // Not taken: the keeper sits in a pool of the duty's
                 // system that no longer takes duty tasks (it shuts down,
                 // and the keeper leaves it soon).  Try again a little
                 // later.
-                if !start_sync(d, true, true) {
-                    d.ready.fetch_min(now_ns().saturating_add(SEAT_RETRY), Ordering::Relaxed);
-                }
+                start_ready(d, true, true, |_| now_ns().saturating_add(SEAT_RETRY));
             }
             // In a seat, the runs just started are duty tasks of its pool:
             // run them (and any others waiting) now.
             if let Some(s) = seat {
                 s.run_tasks();
             }
+            return;
+        }
+        if !plain.is_empty() {
             return;
         }
         if seat.is_none() && self.seat_offered.load(Ordering::Relaxed) {
@@ -933,25 +1045,32 @@ impl DutyRegistry {
         }
         let Ok(reg) = self.reg.try_lock() else { return };
         // The ready ones, most valuable first; seldom more than a few.
-        let mut ready: Vec<&Arc<Inner>> = reg.iter().filter(|d| now >= d.half_due()).collect();
-        if ready.len() > 1 {
-            ready.sort_by_key(|d| std::cmp::Reverse(d.value()));
+        let mut ready: Vec<Arc<Inner>> = Vec::new();
+        let mut half_due = NEVER;
+        for d in reg.iter() {
+            let t = d.half_due();
+            if now >= t {
+                ready.push(Arc::clone(d));
+            } else {
+                half_due = half_due.min(t);
+            }
         }
-        for d in ready {
+        // We run the first now; other idle workers may take the rest.
+        self.half_due.store(if ready.len() > 1 { now } else { half_due }, Ordering::Relaxed);
+        drop(reg);
+        if ready.len() > 1 {
+            ready.sort_by_cached_key(|d| std::cmp::Reverse(d.value()));
+        }
+        for d in &ready {
             if d.waits {
                 // Started as a task of this worker's pool, if it takes
                 // duty tasks; it runs when a worker is idle, or the keeper
                 // takes it.
-                d.running.store(true, Ordering::Relaxed);
-                let r = d.ready.swap(NEVER, Ordering::Relaxed);
-                if !start_sync(d, false, false) {
-                    d.ready.fetch_min(r, Ordering::Relaxed);
-                }
+                start_ready(d, false, false, |ready| ready);
             } else {
-                run(d, false);
+                run_ready(d, false);
             }
         }
-        self.update_half_due(&reg);
     }
 
     /// How long an idle worker searches (running the duties) before it
@@ -1003,7 +1122,15 @@ impl DutyRegistry {
             let until = self.timed_until.load(Ordering::Relaxed);
             return Some(Duration::from_nanos(until.saturating_sub(now_ns()).max(1000)));
         };
-        let next = reg.iter().filter(|d| !d.waits).map(|d| d.due()).min().unwrap_or(NEVER);
+        // One that runs now has no due time yet, but likely has one soon:
+        // look again after the keeper's cost, as for one that just ran.
+        let soon = || now_ns().saturating_add(ns(self.options().keeper_cost));
+        let next = reg
+            .iter()
+            .filter(|d| !d.waits)
+            .map(|d| if d.state.load(Ordering::Relaxed) & RUNNING != 0 { soon() } else { d.due() })
+            .min()
+            .unwrap_or(NEVER);
         drop(reg);
         if next == NEVER {
             if *timed {

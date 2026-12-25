@@ -36,6 +36,13 @@
 //!
 //! Runs of one duty never overlap.
 //!
+//! A run may register, request and drop duties.  Dropping one waits for its
+//! run in progress, except the dropping run itself: a [`Duty`] or an
+//! [`AsyncWaitingDuty`] may drop its own handle and then ends as usual (a
+//! [`SyncWaitingDuty`] must not: it would wait for itself).  So a run must
+//! not drop a duty whose run may be waiting for it.  A duty whose run
+//! panics never runs again; the others go on.
+//!
 //! [`PeriodicDuty`] builds the common shapes on that core: an obligation
 //! to run every period with backoff ([`DutyService::duty`]), deadlines and
 //! touches.  [`duty_fn`] makes a closure a duty.
@@ -58,7 +65,7 @@ pub trait DutyClock: Send + Sync + 'static {
 }
 
 /// A registered duty; dropping it unregisters it, and the duty never runs
-/// again after the drop returns.
+/// again after the drop returns (dropped by its own run: after that run).
 pub trait DutyHandleLike: DutyWaitHint + Send + Sync + 'static {
     type Time;
     type Requester: DutyRequesterLike<Time = Self::Time>;
