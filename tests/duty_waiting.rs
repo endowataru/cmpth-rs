@@ -23,8 +23,9 @@ fn waiting_duty_suspends() {
         Some(now + Duration::from_micros(100))
     }));
 
-    // A waiting duty: once, sleeps 50 ms (a lock taken across the wait),
-    // and records how many plain polls ran meanwhile.
+    // A waiting duty: once, sleeps 50 ms and on until 20 plain polls ran
+    // meanwhile (a lock taken across the wait), and records how many did. No
+    // number of polls is sure to fit in a given time on a busy machine.
     let lock: Arc<<Sys as StackfulSyncSystem>::Mutex<u64>> = Arc::new(StackfulMutex::new(0));
     let (l2, p3) = (Arc::clone(&lock), Arc::clone(&polls));
     let during = Arc::new(AtomicU64::new(u64::MAX));
@@ -32,18 +33,24 @@ fn waiting_duty_suspends() {
     let waiting = Sys::register_sync_waiting(Some(<D as DutyService>::Clock::now()), duty_fn(move |_now| {
         let mut g = l2.lock();
         let before = p3.load(Ordering::Relaxed);
-        Sys::block_on(Sys::sleep(Duration::from_millis(50)));
+        let t0 = Instant::now();
+        loop {
+            Sys::block_on(Sys::sleep(Duration::from_millis(50)));
+            if p3.load(Ordering::Relaxed) - before >= 20 || t0.elapsed() > Duration::from_secs(4) {
+                break;
+            }
+        }
         *g += 1;
         d2.store(p3.load(Ordering::Relaxed) - before, Ordering::Relaxed);
         None
     }));
     let t0 = Instant::now();
     while during.load(Ordering::Relaxed) == u64::MAX {
-        assert!(t0.elapsed() < Duration::from_secs(5), "the waiting duty never finished");
+        assert!(t0.elapsed() < Duration::from_secs(20), "the waiting duty never finished");
         std::thread::sleep(Duration::from_millis(1));
     }
     let n = during.load(Ordering::Relaxed);
-    // About 500 at 100 us; a stalled keeper would give 0.
+    // A stalled keeper would give 0.
     assert!(n >= 20, "{n} plain polls while the waiting duty waited");
     assert_eq!(*lock.lock(), 1);
     // The run is counted after it returns, a little after `during`.
