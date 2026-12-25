@@ -390,7 +390,9 @@ impl<D: TaskDescCore> HandoffTaskDesc for D {
 
     fn try_register_joiner(&self, joiner: Self::Suspended) -> Result<(), Self::Suspended> {
         let joiner_ptr = joiner.desc();
-        let mut cur = self.join_state().load(Ordering::Relaxed);
+        // Acquire: if this load already reads FINISHED, the caller takes
+        // the result next.
+        let mut cur = self.join_state().load(Ordering::Acquire);
         loop {
             if cur == JS_FINISHED {
                 return Err(joiner);

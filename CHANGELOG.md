@@ -83,6 +83,9 @@ without a deprecation cycle (see README "Status").
 
 ### Fixed
 
+- `JoinHandle::join` could return a wrong value on weakly ordered CPUs
+  (ARM): a task found finished while its joiner was about to suspend was
+  read without synchronizing with the write of its result.
 - **A task woken from another pool of the same system ran there.**  A
   wake (`notify`, a waker, a lock's hand-off) from a worker pushed the
   task onto that worker, or switched into it, even when the task belonged
