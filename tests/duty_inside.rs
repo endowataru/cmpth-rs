@@ -151,3 +151,48 @@ fn panic_stops_only_its_duty() {
     assert_eq!(runs.load(Ordering::Relaxed), 1, "a duty that panicked ran again");
     drop((bad, good));
 }
+
+/// Neither `run` nor `num_blocked` is called once the drop returned.
+#[test]
+fn no_code_after_drop() {
+    use cmpth::{Duty, StackfulBuilder, StackfulInitSystem};
+    use cmpth::DefaultDualTaskSystem as Spin; // its idle workers never sleep
+    struct Watch(Arc<AtomicBool>, Arc<AtomicU32>);
+    impl Watch {
+        fn check(&self) {
+            if self.0.load(Ordering::SeqCst) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    impl DutyBase for Watch {
+        type Time = Instant;
+        const HAS_NUM_BLOCKED: bool = true;
+        fn num_blocked(&self) -> u32 {
+            self.check();
+            1
+        }
+    }
+    impl Duty for Watch {
+        fn run(&self, _now: Instant) -> Option<Instant> {
+            self.check();
+            None
+        }
+    }
+    let late = Arc::new(AtomicU32::new(0));
+    let l = late.clone();
+    Spin::builder().workers(3).run(move || {
+        for _ in 0..3000 {
+            let gone: Vec<_> = (0..2).map(|_| Arc::new(AtomicBool::new(false))).collect();
+            let ds: Vec<_> = gone.iter().map(|g| D::register(Some(now()), Watch(g.clone(), l.clone()))).collect();
+            for _ in 0..50 {
+                std::hint::spin_loop();
+            }
+            for (d, g) in ds.into_iter().zip(&gone) {
+                drop(d);
+                g.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    assert_eq!(late.load(Ordering::SeqCst), 0, "a dropped duty's code ran");
+}

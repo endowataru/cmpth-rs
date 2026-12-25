@@ -37,11 +37,14 @@
 //! Runs of one duty never overlap.
 //!
 //! A run may register, request and drop duties.  Dropping one waits for its
-//! run in progress, except the dropping run itself: a [`Duty`] or an
-//! [`AsyncWaitingDuty`] may drop its own handle and then ends as usual (a
-//! [`SyncWaitingDuty`] must not: it would wait for itself).  So a run must
-//! not drop a duty whose run may be waiting for it.  A duty whose run
-//! panics never runs again; the others go on.
+//! run in progress, except the dropping run itself: a [`Duty`] may drop its
+//! own handle and then ends as usual, and an [`AsyncWaitingDuty`]'s run
+//! that does ends at its next pending wait (a [`SyncWaitingDuty`] must not:
+//! it would wait for itself).  So a run must not drop a duty whose run may
+//! be waiting for it.  No runner calls a duty's code once its drop returned
+//! (a request still in progress may ask `num_blocked`), but what it captured
+//! may be freed a little later, by another thread.  A
+//! duty whose run panics never runs again; the others go on.
 //!
 //! [`PeriodicDuty`] builds the common shapes on that core: an obligation
 //! to run every period with backoff ([`DutyService::duty`]), deadlines and
