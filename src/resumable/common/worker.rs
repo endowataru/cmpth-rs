@@ -19,7 +19,7 @@ use std::ptr;
 use crate::resumable::common::deque::Steal;
 use crate::resumable::common::worker_core::WorkerCore;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
-use crate::resumable::common::scheduler::Scheduler;
+use crate::resumable::common::scheduler::{recursion_pool_threshold, Scheduler};
 use crate::resumable::common::system::{PoolSystem, WorkerSystem};
 use crate::resumable::common::desc::{RunningTaskToken, SuspendedTaskToken, TaskDescAlloc};
 
@@ -90,9 +90,20 @@ pub trait RecursionAlloc {
     ///
     /// # Safety
     /// `ptr` must have come from [`alloc_recursion_frame`](Self::alloc_recursion_frame)
-    /// on this same worker with this same `layout`, and no other references
-    /// to it may exist after this call.
+    /// on a worker of this system (of any pool), or from
+    /// [`alloc_recursion_frame_off_worker`](Self::alloc_recursion_frame_off_worker),
+    /// with this same `layout`, and no other references to it may exist
+    /// after this call.
     unsafe fn free_recursion_frame(&self, ptr: *mut u8, layout: Layout);
+
+    /// Allocate `layout` outside every worker.
+    fn alloc_recursion_frame_off_worker(layout: Layout) -> *mut u8;
+
+    /// Free a frame outside every worker.
+    ///
+    /// # Safety
+    /// As for [`free_recursion_frame`](Self::free_recursion_frame).
+    unsafe fn free_recursion_frame_off_worker(ptr: *mut u8, layout: Layout);
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +521,14 @@ impl<S: WorkerSystem + PoolSystem> RecursionAlloc for UltWorker<S> {
 
     unsafe fn free_recursion_frame(&self, ptr: *mut u8, layout: Layout) {
         unsafe { self.shared().recursion_pool.dealloc(self.core.num(), ptr, layout) };
+    }
+
+    fn alloc_recursion_frame_off_worker(layout: Layout) -> *mut u8 {
+        S::RecursionPool::alloc_unpooled(recursion_pool_threshold::<S>(), layout)
+    }
+
+    unsafe fn free_recursion_frame_off_worker(ptr: *mut u8, layout: Layout) {
+        unsafe { S::RecursionPool::dealloc_unpooled(recursion_pool_threshold::<S>(), ptr, layout) };
     }
 }
 

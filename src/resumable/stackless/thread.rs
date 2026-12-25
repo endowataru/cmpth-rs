@@ -17,6 +17,7 @@ use crate::resumable::common::thread::{align_down, drop_stack_result, JoinHandle
 use crate::resumable::common::desc::{HasExternalQueue, SuspendedTaskToken, TaskDesc, TaskDescAlloc, TaskDescCore, TaskExitSink};
 use crate::resumable::stackless::desc::WakerTaskDesc;
 use crate::resumable::stackless::desc::{AsyncTaskDesc, HasPollFn, TaskPollResult};
+use crate::resumable::common::waker::push_continuation;
 use crate::resumable::common::worker::{AsyncTaskPool, DescWorkerOps, LocalQueue, RecursionAlloc, UltWorker, WorkerOps};
 
 // ---------------------------------------------------------------------------
@@ -341,7 +342,15 @@ where
     S::Desc: AsyncTaskDesc,
 {
     fn resume(&self, cont: <S::Desc as TaskDesc>::Suspended) {
-        if cont.is_poll_fn_dispatch() {
+        // The finished task ran in its own pool: compare with that, not with
+        // the worker, whose lookup would cost this path a few ns.
+        // SAFETY: the joiner still holds the handle, so the descriptor is
+        // live, and nobody else reads or writes its owned fields.
+        let done = unsafe { SuspendedTaskToken::<S::Desc>::from_raw(self.desc_ptr) };
+        if done.external_queue() != cont.external_queue() {
+            // A joiner in another pool goes on there.
+            push_continuation::<S>(cont);
+        } else if cont.is_poll_fn_dispatch() {
             self.continue_with.set(Some(cont));
         } else {
             // A real ULT continuation — push it back to the run queue like
@@ -447,8 +456,9 @@ where
 /// allocation. Storage comes from a per-worker free list keyed by size
 /// (see `Scheduler::recursion_pool`, reached via
 /// [`RecursionAlloc::alloc_recursion_frame`]) instead of the global
-/// allocator, falling back to a raw allocation when called outside a
-/// worker.
+/// allocator, falling back to a one-off allocation when called outside a
+/// worker. The frame may be dropped anywhere: in another pool, or outside
+/// every worker.
 ///
 /// An `async fn` cannot directly recurse — the call `f(n - 1).await`
 /// inside `f`'s own body would need `f`'s state machine to embed another
@@ -495,7 +505,7 @@ where
     let layout = Layout::new::<F>();
     let raw = match S::Worker::current() {
         Some(wk) => wk.alloc_recursion_frame(layout),
-        None => unsafe { std::alloc::alloc(layout) },
+        None => S::Worker::alloc_recursion_frame_off_worker(layout),
     };
     if raw.is_null() {
         std::alloc::handle_alloc_error(layout);
@@ -552,7 +562,9 @@ where
             Some(wk) => unsafe {
                 wk.free_recursion_frame(self.ptr.as_ptr() as *mut u8, layout)
             },
-            None => unsafe { std::alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout) },
+            None => unsafe {
+                S::Worker::free_recursion_frame_off_worker(self.ptr.as_ptr() as *mut u8, layout)
+            },
         }
     }
 }
@@ -590,13 +602,13 @@ where
     // worker yet to own a pool slot, and this runs exactly once per
     // `run_async` call anyway, so there's nothing to gain from pooling it.
     // Still wrapped via `Node::wrap_fresh` (not a bare `Box::new`), and
-    // marked `oversized` unconditionally, so its eventual dealloc (through
+    // marked a one-off (pool 0) unconditionally, so its eventual dealloc (through
     // the pool, like any other completed async task) can recover the node
     // via `Node::node_of` and always raw-frees it, rather than risking it
     // being pushed onto a free list sized for `S::ASYNC_POOL_SIZE`, which
     // this allocation doesn't necessarily match.
     let payload = S::Desc::alloc(stack_size, false);
-    let desc = crate::resumable::common::pool::Node::wrap_fresh(0, true, payload);
+    let desc = crate::resumable::common::pool::Node::wrap_fresh(0, 0, payload);
     // SAFETY: `desc` was just freshly allocated above and has never been
     // wrapped in a token before — trivially exclusive.
     let mut token = unsafe { SuspendedTaskToken::from_raw(desc) };

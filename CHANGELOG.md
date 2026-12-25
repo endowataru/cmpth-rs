@@ -87,6 +87,11 @@ without a deprecation cycle (see README "Status").
 
 ### Fixed
 
+- A task may be joined, awaited or dropped from a task of another pool of
+  the same system: its descriptor is freed instead of entering that pool's
+  lists (an index out of bounds), and the joiner goes on in its own pool.
+- A `recurse` frame may be dropped in another pool than the one that made
+  it, or outside every pool.
 - `JoinHandle::join` could return a wrong value on weakly ordered CPUs
   (ARM): a task found finished while its joiner was about to suspend was
   read without synchronizing with the write of its result.
