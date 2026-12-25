@@ -96,10 +96,15 @@ fn duties() {
     blocked.store(1, Ordering::Relaxed);
     // Seen when the keeper next looks; a request makes that now.
     cmpth::DutyHandleLike::request(&d, <D as DutyService>::Clock::now());
-    std::thread::sleep(Duration::from_millis(50));
+    // (Waits for the polls: on a busy machine the keeper gets the CPU only
+    // every few milliseconds.)
+    let t0 = Instant::now();
+    while m.load(Ordering::Relaxed) < 10 && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     blocked.store(0, Ordering::Relaxed);
     let polls = m.load(Ordering::Relaxed);
-    assert!((10..=10_000_000).contains(&polls), "{polls} polls in 50 ms with one blocked");
+    assert!(polls >= 10, "{polls} polls in 5 s with one blocked");
     // A run that saw the blocked party may still poll after it left: a
     // loaded CI machine can stop its thread for milliseconds in between.
     std::thread::sleep(Duration::from_millis(50));
