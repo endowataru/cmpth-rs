@@ -190,6 +190,9 @@ serve work that only polling can drive (61 commits since 0.4.0).
   `HalfCap`: half the workers, Tokio's; `FixedCap<N>`) and the others park
   at once.  A searcher spins for twice its average idle period when that
   is below 100 us; producers wake a sleeper only when nobody searches.
+  Their counts and times are the defaults of `IdleConfig`, the last type
+  parameter of each: implement it on a marker type to change some of them
+  (`ParkIdle<FutexWait, MyIdle>`).
 - `ParkDualTaskSystem` (`SearchIdle`) and `ParkHalfDualTaskSystem`
   (`SearchIdle<HalfCap>`): `DefaultDualTaskSystem` with parking workers.
 - **Steal policies** (`StealPolicy`): `SweepSteal` (every other worker

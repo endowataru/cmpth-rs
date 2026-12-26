@@ -136,18 +136,93 @@ impl<C: IdleContext> IdleContext for NoRetry<'_, C> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// IdleConfig
+// ---------------------------------------------------------------------------
+
+/// The numbers of the standard idle policies.  A *round* is one search that
+/// found nothing.  Implement it on a marker type, giving only what differs,
+/// and name that in the policy:
+///
+/// ```
+/// use cmpth::{FutexWait, IdleConfig, ParkIdle};
+///
+/// struct LongSpin;
+///
+/// impl IdleConfig for LongSpin {
+///     const SPIN_ROUNDS: u32 = 1024;
+/// }
+///
+/// type Idle = ParkIdle<FutexWait, LongSpin>;
+/// ```
+pub trait IdleConfig: 'static {
+    /// [`ParkIdle`]: rounds that only spin, before the first yield.
+    const SPIN_ROUNDS: u32 = 64;
+
+    /// [`ParkIdle`]: rounds that then yield the base thread, before the
+    /// worker parks.
+    const YIELD_ROUNDS: u32 = 64;
+
+    /// [`SpinIdle`], [`SearchIdle`]: yield the base thread once every this
+    /// many rounds; 0 for never.  `SpinIdle` runs the duties then as well.
+    const YIELD_INTERVAL: u32 = 64;
+
+    /// [`SearchIdle`]: a searcher runs the duties once every this many
+    /// rounds; 0 for never.
+    const DUTY_INTERVAL: u32 = 4;
+
+    /// [`SearchIdle`]: a searcher reads the clock, to see whether its time
+    /// is up, once every this many rounds; 0 for never, so that it searches
+    /// until it finds work.
+    const CLOCK_INTERVAL: u32 = 16;
+
+    /// [`SearchIdle`]: a worker whose idle periods average this or more
+    /// parks at once instead of searching.
+    const SEARCH_LIMIT: Duration = Duration::from_micros(100);
+
+    /// [`SearchIdle`]: a searcher gives up after this many times its average
+    /// idle period.
+    const SEARCH_FACTOR: u32 = 2;
+
+    /// [`SearchIdle`]: a shorter average, such as that of a worker that was
+    /// never idle before, counts as this.
+    const MIN_AVERAGE: Duration = Duration::from_micros(1);
+
+    /// [`SearchIdle`]: the latest idle period enters the moving average with
+    /// a weight of one over this; at least 1.
+    const AVERAGE_WINDOW: u32 = 4;
+}
+
+/// The default [`IdleConfig`].
+pub struct DefaultIdleConfig;
+
+impl IdleConfig for DefaultIdleConfig {}
+
+/// Whether `round` is one of every `interval` rounds; never if that is 0.
+#[inline(always)]
+fn is_every(interval: u32, round: u32) -> bool {
+    interval != 0 && round % interval == 0
+}
 
 // ---------------------------------------------------------------------------
 // SpinIdle
 // ---------------------------------------------------------------------------
 
-/// Never sleeps: spin, and yield to the OS every 64 consecutive empty rounds.
+/// Never sleeps: spin, and yield to the OS every
+/// [`YIELD_INTERVAL`](IdleConfig::YIELD_INTERVAL) consecutive empty rounds.
 /// Lowest wake latency and zero producer-side cost, at the price of burning
 /// a core per idle worker.
-#[derive(Default)]
-pub struct SpinIdle;
+pub struct SpinIdle<N: IdleConfig = DefaultIdleConfig> {
+    _config: PhantomData<fn() -> N>,
+}
 
-impl IdlePolicy for SpinIdle {
+impl<N: IdleConfig> Default for SpinIdle<N> {
+    fn default() -> Self {
+        SpinIdle { _config: PhantomData }
+    }
+}
+
+impl<N: IdleConfig> IdlePolicy for SpinIdle<N> {
     type Episode = u32;
 
     #[inline(always)]
@@ -163,7 +238,7 @@ impl IdlePolicy for SpinIdle {
         std::hint::spin_loop();
         if !cx.retry() {
             *ep += 1;
-            if *ep & 0x3F == 0 {
+            if is_every(N::YIELD_INTERVAL, *ep) {
                 cx.run_duties();
                 cx.yield_now();
             }
@@ -178,11 +253,9 @@ impl IdlePolicy for SpinIdle {
 // ParkIdle
 // ---------------------------------------------------------------------------
 
-const SPIN_ROUNDS: u32 = 64;
-const YIELD_ROUNDS: u32 = 64;
-
 /// Spins, then yields, then blocks the OS thread until a producer wakes it,
-/// through `W` ([`FutexWait`] by default, [`CondvarWait`]).
+/// through `W` ([`FutexWait`] by default, [`CondvarWait`]).  `N` says for
+/// how many rounds ([`IdleConfig`]).
 ///
 /// Blocks the *OS thread*: the pool's `Base` must be a system whose threads
 /// are OS threads (`OsSystem`); parking a worker that is itself a user-level
@@ -207,11 +280,17 @@ const YIELD_ROUNDS: u32 = 64;
 /// search finds the work. The fences are required on weak-memory hardware:
 /// neither the deque push nor a `SeqCst` RMW alone orders a store before a
 /// later load on another location.
-#[derive(Default)]
-pub struct ParkIdle<W: ParkWait = FutexWait> {
+pub struct ParkIdle<W: ParkWait = FutexWait, N: IdleConfig = DefaultIdleConfig> {
     sleepers: AtomicUsize,
     epoch: AtomicU32,
     wait: W,
+    _config: PhantomData<fn() -> N>,
+}
+
+impl<W: ParkWait, N: IdleConfig> Default for ParkIdle<W, N> {
+    fn default() -> Self {
+        ParkIdle { sleepers: AtomicUsize::new(0), epoch: AtomicU32::new(0), wait: W::default(), _config: PhantomData }
+    }
 }
 
 /// How a parked worker blocks its OS thread until `epoch` changes: the
@@ -388,7 +467,7 @@ pub struct ParkEpisode {
     timed: bool,
 }
 
-impl<W: ParkWait> ParkIdle<W> {
+impl<W: ParkWait, N: IdleConfig> ParkIdle<W, N> {
     #[inline(never)]
     fn wake_one(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -403,7 +482,7 @@ impl<W: ParkWait> ParkIdle<W> {
     }
 }
 
-impl<W: ParkWait> IdlePolicy for ParkIdle<W> {
+impl<W: ParkWait, N: IdleConfig> IdlePolicy for ParkIdle<W, N> {
     type Episode = ParkEpisode;
 
     #[inline]
@@ -432,9 +511,9 @@ impl<W: ParkWait> IdlePolicy for ParkIdle<W> {
         match ep.ticket {
             None => {
                 ep.rounds += 1;
-                if ep.rounds <= SPIN_ROUNDS {
+                if ep.rounds <= N::SPIN_ROUNDS {
                     std::hint::spin_loop();
-                } else if ep.rounds <= SPIN_ROUNDS + YIELD_ROUNDS {
+                } else if ep.rounds <= N::SPIN_ROUNDS + N::YIELD_ROUNDS {
                     cx.run_duties();
                     cx.yield_now();
                 } else {
@@ -513,18 +592,17 @@ impl<const N: usize> SearchCap for FixedCap<N> {
     }
 }
 
-/// Spin time limit of [`SearchIdle`]: a worker whose idle periods average
-/// below this spins for twice its average, otherwise it parks at once.
-const SEARCH_LIMIT_NS: u64 = 100_000;
-
 /// The standard parking idle policy: a few idle workers search, the others
 /// park ([`ParkIdle`]'s protocol, on a futex).
 ///
 /// * At most `C::cap` workers search at once (Go and Tokio limit their
 ///   spinning threads the same way); a worker over the cap parks at once.
-/// * A searcher spins for twice the average length of its own past idle
-///   periods if that is below 100 us, else it parks at once.  The clock is
-///   read on the idle worker itself, every 16 rounds; no OS timer.
+/// * A searcher spins for a multiple
+///   ([`SEARCH_FACTOR`](IdleConfig::SEARCH_FACTOR)) of the average length of
+///   its own past idle periods if that average is below
+///   [`SEARCH_LIMIT`](IdleConfig::SEARCH_LIMIT), else it parks at once.  The
+///   clock is read on the idle worker itself, every
+///   [`CLOCK_INTERVAL`](IdleConfig::CLOCK_INTERVAL) rounds; no OS timer.
 /// * A producer wakes a sleeper only when nobody searches; a searcher that
 ///   finds work and was the last one wakes one sleeper, so that while work
 ///   is around someone keeps looking and parallelism ramps up one worker at
@@ -539,14 +617,14 @@ const SEARCH_LIMIT_NS: u64 = 100_000;
 /// searcher (and then the registration, or the searcher sees the work) or
 /// the searcher's last search sees the work.  A worker over the cap
 /// increments `searching` only briefly and goes the same way.
-pub struct SearchIdle<C: SearchCap = GoCap, W: ParkWait = FutexWait> {
-    park: ParkIdle<W>,
+pub struct SearchIdle<C: SearchCap = GoCap, W: ParkWait = FutexWait, N: IdleConfig = DefaultIdleConfig> {
+    park: ParkIdle<W, N>,
     searching: AtomicUsize,
     workers: AtomicUsize,
     _cap: std::marker::PhantomData<C>,
 }
 
-impl<C: SearchCap, W: ParkWait> Default for SearchIdle<C, W> {
+impl<C: SearchCap, W: ParkWait, N: IdleConfig> Default for SearchIdle<C, W, N> {
     fn default() -> Self {
         SearchIdle {
             park: ParkIdle::default(),
@@ -564,14 +642,13 @@ pub struct SearchEpisode {
     search_since: Option<Instant>,
     /// This episode decided to park.
     parking: bool,
-    /// Start of this idle period, and the moving average (1/4 weight) of
-    /// past periods.
+    /// Start of this idle period, and the moving average of past periods.
     since: Option<Instant>,
     avg_ns: u64,
     spin_ns: u64,
 }
 
-impl<C: SearchCap, W: ParkWait> SearchIdle<C, W> {
+impl<C: SearchCap, W: ParkWait, N: IdleConfig> SearchIdle<C, W, N> {
     /// Become a searcher if the cap allows; `now` starts the spin.
     fn try_search(&self, ep: &mut SearchEpisode, now: Instant) -> bool {
         let n = self.searching.fetch_add(1, Ordering::SeqCst);
@@ -583,6 +660,16 @@ impl<C: SearchCap, W: ParkWait> SearchIdle<C, W> {
         } else {
             self.searching.fetch_sub(1, Ordering::SeqCst);
             false
+        }
+    }
+
+    /// How long a worker whose idle periods average `avg_ns` searches.
+    #[inline]
+    fn search_ns(avg_ns: u64) -> u64 {
+        if avg_ns < N::SEARCH_LIMIT.as_nanos() as u64 {
+            N::SEARCH_FACTOR as u64 * avg_ns.max(N::MIN_AVERAGE.as_nanos() as u64)
+        } else {
+            0
         }
     }
 
@@ -598,11 +685,11 @@ impl<C: SearchCap, W: ParkWait> SearchIdle<C, W> {
     fn start_parking(&self, ep: &mut SearchEpisode) {
         ep.parking = true;
         // Straight to registration in `ParkIdle`'s protocol.
-        ep.park.rounds = SPIN_ROUNDS + YIELD_ROUNDS;
+        ep.park.rounds = N::SPIN_ROUNDS + N::YIELD_ROUNDS;
     }
 }
 
-impl<C: SearchCap, W: ParkWait> IdlePolicy for SearchIdle<C, W> {
+impl<C: SearchCap, W: ParkWait, N: IdleConfig> IdlePolicy for SearchIdle<C, W, N> {
     type Episode = SearchEpisode;
 
     fn set_workers(&self, n: usize) {
@@ -621,7 +708,8 @@ impl<C: SearchCap, W: ParkWait> IdlePolicy for SearchIdle<C, W> {
     fn work_found<X: IdleContext>(&self, ep: &mut SearchEpisode, cx: &X) {
         if let Some(t) = ep.since.take() {
             let d = t.elapsed().as_nanos() as u64;
-            ep.avg_ns = ep.avg_ns - ep.avg_ns / 4 + d / 4;
+            let window = N::AVERAGE_WINDOW as u64;
+            ep.avg_ns = ep.avg_ns - ep.avg_ns / window + d / window;
         }
         let last = self.stop_searching(ep);
         ep.parking = false;
@@ -651,8 +739,7 @@ impl<C: SearchCap, W: ParkWait> IdlePolicy for SearchIdle<C, W> {
                     if ep.since.is_none() {
                         ep.since = Some(now);
                     }
-                    ep.spin_ns = if ep.avg_ns < SEARCH_LIMIT_NS { 2 * ep.avg_ns.max(1000) } else { 0 };
-                    ep.spin_ns = ep.spin_ns.max(cx.duty_wait_spin_ns());
+                    ep.spin_ns = Self::search_ns(ep.avg_ns).max(cx.duty_wait_spin_ns());
                     if self.try_search(ep, now) {
                         return;
                     }
@@ -660,13 +747,13 @@ impl<C: SearchCap, W: ParkWait> IdlePolicy for SearchIdle<C, W> {
                 }
                 Some(since) => {
                     ep.park.rounds += 1;
-                    if ep.park.rounds & 0xF != 0 || (since.elapsed().as_nanos() as u64) < ep.spin_ns {
-                        if ep.park.rounds & 0x3 == 0 {
+                    if !is_every(N::CLOCK_INTERVAL, ep.park.rounds) || (since.elapsed().as_nanos() as u64) < ep.spin_ns {
+                        if is_every(N::DUTY_INTERVAL, ep.park.rounds) {
                             // A searcher runs the duties often: one may
                             // complete what a suspended task waits for.
                             cx.run_duties();
                         }
-                        if ep.park.rounds & 0x3F == 0 {
+                        if is_every(N::YIELD_INTERVAL, ep.park.rounds) {
                             cx.yield_now();
                         } else {
                             std::hint::spin_loop();
