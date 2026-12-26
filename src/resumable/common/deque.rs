@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crossbeam_utils::CachePadded;
+
 use crate::spin::SpinLock;
 
 pub use crate::traits::component::run_queue::{RunQueueStealer, Steal, WorkerRunQueue};
@@ -25,22 +27,23 @@ pub use crate::traits::component::run_queue::{RunQueueStealer, Steal, WorkerRunQ
 // `StealPathQueue` (`external_queue.rs`) uses, so the common empty case
 // never touches the lock.
 //
-// On cache lines of its own (128 bytes on Apple silicon): a yielding worker
-// writes here at every turn, and the workers' queues are allocated one after
-// another.
-#[repr(align(128))]
+// A yielding worker writes here at every turn, and the workers' queues are
+// allocated one after another, so neither this nor the items share a cache
+// line with another worker's (`CachePadded`).
 struct Deferred<T: Send> {
     non_empty: AtomicBool,
-    q: SpinLock<VecDeque<T>>,
+    q: SpinLock<VecDeque<CachePadded<T>>>,
 }
 
-/// Initial capacity of [`Deferred`]: enough to keep the slots of two workers
-/// apart as well.
-const DEFERRED_CAP: usize = 64;
+impl<T: Send> Default for Deferred<T> {
+    fn default() -> Self {
+        Deferred { non_empty: AtomicBool::new(false), q: SpinLock::new(VecDeque::new()) }
+    }
+}
 
 impl<T: Send> Deferred<T> {
     fn push(&self, v: T) {
-        self.q.lock().push_back(v);
+        self.q.lock().push_back(CachePadded::new(v));
         self.non_empty.store(true, Ordering::Release);
     }
 
@@ -53,7 +56,7 @@ impl<T: Send> Deferred<T> {
         if q.is_empty() {
             self.non_empty.store(false, Ordering::Relaxed);
         }
-        item
+        item.map(CachePadded::into_inner)
     }
 }
 
@@ -77,7 +80,7 @@ pub struct HybridRunQueue<T: Send> {
     /// Owner-only end (see the trait contract on [`WorkerRunQueue`]).
     main: UnsafeCell<crossbeam_deque::Worker<T>>,
     main_stealer: crossbeam_deque::Stealer<T>,
-    deferred: Arc<Deferred<T>>,
+    deferred: Arc<CachePadded<Deferred<T>>>,
 }
 
 unsafe impl<T: Send> Send for HybridRunQueue<T> {}
@@ -93,7 +96,7 @@ impl<T: Send> Default for HybridRunQueue<T> {
         HybridRunQueue {
             main: UnsafeCell::new(main),
             main_stealer,
-            deferred: Arc::new(Deferred { non_empty: AtomicBool::new(false), q: SpinLock::new(VecDeque::with_capacity(DEFERRED_CAP)) }),
+            deferred: Arc::default(),
         }
     }
 }
@@ -133,7 +136,7 @@ impl<T: Send + 'static> WorkerRunQueue<T> for HybridRunQueue<T> {
 /// through the owning worker's own (otherwise `Cell`-guarded) state.
 pub struct HybridStealer<T: Send> {
     main: crossbeam_deque::Stealer<T>,
-    deferred: Arc<Deferred<T>>,
+    deferred: Arc<CachePadded<Deferred<T>>>,
 }
 
 impl<T: Send> Clone for HybridStealer<T> {
