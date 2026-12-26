@@ -126,6 +126,7 @@ name = "cmpth"
 version = "0.5.0"
 dependencies = [
  "crossbeam-deque",
+ "crossbeam-utils",
  "libc",
 ]
 
