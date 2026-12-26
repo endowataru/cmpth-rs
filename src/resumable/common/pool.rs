@@ -29,6 +29,8 @@ use std::mem::offset_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crossbeam_utils::CachePadded;
+
 use crate::resumable::common::desc::TaskDescAlloc;
 use crate::resumable::common::stack::{HeapStack, StackAlloc};
 
@@ -332,11 +334,11 @@ fn new_workers_and_pro_arrays<N>(
 ) -> (Box<[WorkerEntry<N>]>, Box<[UnsafeCell<Vec<ProList<N>>>]>) {
     let workers = (0..num_workers)
         .map(|_| WorkerEntry {
-            local: LocalHalf { con_local: UnsafeCell::new(null_mut()) },
-            remote: RemoteHalf {
+            local: CachePadded::new(LocalHalf { con_local: UnsafeCell::new(null_mut()) }),
+            remote: CachePadded::new(RemoteHalf {
                 lock: AtomicBool::new(false),
                 con_remote: UnsafeCell::new(null_mut()),
-            },
+            }),
         })
         .collect();
     let pro_arrays = (0..num_workers)
@@ -470,8 +472,7 @@ impl<D> ProList<D> {
 
 /// "Local" half of a worker pool entry: only touched by the owning worker.
 ///
-/// Placed on its own cache line to avoid false sharing with the remote half.
-#[repr(C, align(64))]
+/// On a cache line of its own, away from the remote half.
 struct LocalHalf<D> {
     /// Head of the local free list.  Lock-free: only the owning worker reads
     /// or writes this.
@@ -480,8 +481,7 @@ struct LocalHalf<D> {
 
 /// "Remote" half of a worker pool entry: written by other workers.
 ///
-/// Protected by `lock` and placed on its own cache line.
-#[repr(C, align(64))]
+/// Protected by `lock`, and on a cache line of its own.
 struct RemoteHalf<D> {
     lock: AtomicBool,
     /// Head of the remote free list.  Other workers prepend full batches here
@@ -491,8 +491,8 @@ struct RemoteHalf<D> {
 }
 
 struct WorkerEntry<D> {
-    local: LocalHalf<D>,
-    remote: RemoteHalf<D>,
+    local: CachePadded<LocalHalf<D>>,
+    remote: CachePadded<RemoteHalf<D>>,
 }
 
 // Safety: LocalHalf is only touched by the owning worker; RemoteHalf is

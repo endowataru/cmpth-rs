@@ -34,6 +34,8 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::task::Poll;
 
+use crossbeam_utils::CachePadded;
+
 use crate::traits::{CallSlot, Delegator as DelegatorTrait, DelegatorConsumer, Ready, Resumable, StackfulResumable, SuspendableSystem};
 
 /// A caller's queue node, with everything the holder touches for it in
@@ -75,10 +77,11 @@ impl CombiningConfig for DefaultCombining {}
 
 /// On its own cache line: every caller swaps `tail`.  `K`: see
 /// [`CombiningConfig`].
-#[repr(align(128))]
 pub struct CombiningDelegator<S: SuspendableSystem, C: DelegatorConsumer<S>, K: CombiningConfig = DefaultCombining> {
     tail: AtomicPtr<Node<S, C>>,
     consumer: UnsafeCell<C>,
+    /// Holds nothing: aligns and pads the whole.
+    _line: CachePadded<()>,
     _config: PhantomData<K>,
 }
 
@@ -93,7 +96,7 @@ where
     C: DelegatorConsumer<S>,
 {
     pub fn new(consumer: C) -> Self {
-        CombiningDelegator { tail: AtomicPtr::new(null_mut()), consumer: UnsafeCell::new(consumer), _config: PhantomData }
+        CombiningDelegator { tail: AtomicPtr::new(null_mut()), consumer: UnsafeCell::new(consumer), _line: CachePadded::new(()), _config: PhantomData }
     }
 
     /// Holder only.
