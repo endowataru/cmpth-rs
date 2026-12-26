@@ -120,6 +120,10 @@ pub trait UltDualConfig: WorkerTlsAnchor + Sized + Send + Sync + 'static {
     /// Stack size for each ULT (in bytes).
     const STACK_SIZE: usize = 64 * 1024;
 
+    /// While a worker has only deferred tasks (ULTs that wait by calling
+    /// `yield_now`), how often it lets its base thread's other threads run.
+    const DEFERRED_YIELD_INTERVAL: std::time::Duration = crate::resumable::common::worker_core::DEFERRED_YIELD_INTERVAL;
+
     /// Fixed slot size for the `spawn_async` descriptor pool.
     const ASYNC_POOL_SIZE: usize = 512;
 }
@@ -151,6 +155,7 @@ impl<M: UltDualConfig> WorkerSystem for UltDualSystem<M> {
     type Duties = <M as UltDualConfig>::Duties;
     type Observe = <M as UltDualConfig>::Observe;
     type Hooks = <M as UltDualConfig>::Hooks;
+    const DEFERRED_YIELD_INTERVAL: std::time::Duration = <M as UltDualConfig>::DEFERRED_YIELD_INTERVAL;
 
     fn worker_tls() -> &'static <M::Base as NestableSystem>::ThreadSpecific<UltWorker<Self>> {
         TlsSlot::from_anchor(<M as WorkerTlsAnchor>::anchor())

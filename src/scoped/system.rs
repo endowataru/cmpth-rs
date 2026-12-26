@@ -88,6 +88,10 @@ pub trait ScopedConfig: Sized + Send + Sync + 'static {
 
     /// Per-worker start/stop hooks; see [`crate::WorkerSystem::Hooks`].
     type Hooks: crate::traits::component::worker_hooks::WorkerHooks;
+
+    /// A task that waits for a stolen branch and finds nothing else to run
+    /// runs the duties once every this many tries; 0 for never.
+    const WAIT_DUTY_INTERVAL: u32 = 64;
 }
 
 /// The default [`ScopedConfig`]: [`SpinIdle`], same as every other

@@ -200,7 +200,7 @@ impl IdleConfig for DefaultIdleConfig {}
 
 /// Whether `round` is one of every `interval` rounds; never if that is 0.
 #[inline(always)]
-fn is_every(interval: u32, round: u32) -> bool {
+pub(crate) fn is_every(interval: u32, round: u32) -> bool {
     interval != 0 && round % interval == 0
 }
 

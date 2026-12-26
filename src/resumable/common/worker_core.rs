@@ -9,11 +9,12 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::resumable::common::deque::{Steal, WorkerRunQueue};
 use crate::resumable::common::external_queue::WakeHook;
 use crate::resumable::common::dispatch::{DispatchPolicy, Site, TaskSources};
-use crate::resumable::common::idle::{IdleCx, IdlePolicy};
+use crate::resumable::common::idle::{IdleCx, IdlePolicy, is_every};
 use crate::resumable::common::observe::{SchedObserver, StealOutcome};
 use crate::resumable::common::worker_hooks::HooksSlot;
 use crate::resumable::common::lookup::CurrentLookup;
@@ -102,7 +103,7 @@ impl<S: WorkerSystem> WorkerCore<S> {
     /// After a task's `yield_now` resumed on this worker: run the ready
     /// duties (a yield is a point where other work may go first), and if
     /// the worker only has deferred tasks, let the base thread's other
-    /// threads run once every [`DEFER_OS_YIELD_NS`].  By time, not by
+    /// threads run once every [`WorkerSystem::DEFERRED_YIELD_INTERVAL`].  By time, not by
     /// count: a waiter's turn (a test of what it waits for, a context
     /// switch) is much longer than an idle loop's.
     #[inline(never)]
@@ -118,7 +119,7 @@ impl<S: WorkerSystem> WorkerCore<S> {
         let last = self.os_yielded_at.get();
         if last == 0 {
             self.os_yielded_at.set(now);
-        } else if now.wrapping_sub(last) >= DEFER_OS_YIELD_NS {
+        } else if now.wrapping_sub(last) >= S::DEFERRED_YIELD_INTERVAL.as_nanos() as u64 {
             <S::Base as crate::traits::SpawnableStackfulTaskSystem>::yield_now();
             self.os_yielded_at.set(crate::resumable::common::duty::now_ns().max(1));
         }
@@ -267,13 +268,14 @@ where
 }
 
 /// What a waiting task does after `try_run_one` found nothing: spin, and
-/// every 64 rounds run the system's duties (it cannot park: what it waits
-/// for does not count as new work, so nothing would wake it).
+/// every `duty_interval` rounds (0: never) run the system's duties (it
+/// cannot park: what it waits for does not count as new work, so nothing
+/// would wake it).
 #[inline]
-pub(crate) fn wait_round<S: WorkerSystem>(rounds: &mut u32) {
+pub(crate) fn wait_round<S: WorkerSystem>(rounds: &mut u32, duty_interval: u32) {
     std::hint::spin_loop();
     *rounds = rounds.wrapping_add(1);
-    if *rounds & 0x3F == 0 {
+    if is_every(duty_interval, *rounds) {
         if let Some(r) = <S::Duties as crate::resumable::common::duty::DutyDomain>::served() {
             r.run_idle();
         }
@@ -314,9 +316,9 @@ where
     wk.hooks_slot().stop(&pool.hooks);
 }
 
-/// How long a worker with only deferred tasks keeps its base thread before
-/// letting the thread's other threads run.  Measured with waiters whose
+/// The default of [`WorkerSystem::DEFERRED_YIELD_INTERVAL`] and of the
+/// config traits' items of that name.  Measured with waiters whose
 /// turn includes a test of a transport (4 processes on fewer CPUs, a
 /// progress thread among them): every turn, 10 us and 1 us of yielding
 /// alike, and well ahead of every 64th turn.
-pub(crate) const DEFER_OS_YIELD_NS: u64 = 10_000;
+pub(crate) const DEFERRED_YIELD_INTERVAL: Duration = Duration::from_micros(10);

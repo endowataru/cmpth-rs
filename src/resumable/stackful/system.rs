@@ -385,6 +385,10 @@ pub trait UltConfig: WorkerTlsAnchor + Sized + Send + Sync + 'static {
     /// Stack size for each ULT (in bytes).
     const STACK_SIZE: usize = 64 * 1024;
 
+    /// While a worker has only deferred tasks (ULTs that wait by calling
+    /// `yield_now`), how often it lets its base thread's other threads run.
+    const DEFERRED_YIELD_INTERVAL: std::time::Duration = crate::resumable::common::worker_core::DEFERRED_YIELD_INTERVAL;
+
     /// Current-worker lookup policy. `where Self: WorkerSystem` — the lowest
     /// rung that makes `CurrentLookup<Self>` well-formed (that trait's own
     /// declaration is `CurrentLookup<S: WorkerSystem>`); same
@@ -423,6 +427,7 @@ impl<M: UltConfig> WorkerSystem for M {
     type Duties = <M as UltConfig>::Duties;
     type Observe = <M as UltConfig>::Observe;
     type Hooks = <M as UltConfig>::Hooks;
+    const DEFERRED_YIELD_INTERVAL: std::time::Duration = <M as UltConfig>::DEFERRED_YIELD_INTERVAL;
 
     fn worker_tls() -> &'static <M::Base as NestableSystem>::ThreadSpecific<UltWorker<Self>> {
         TlsSlot::from_anchor(<M as WorkerTlsAnchor>::anchor())

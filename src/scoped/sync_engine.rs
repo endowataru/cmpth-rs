@@ -90,7 +90,7 @@ where
             let mut rounds = 0;
             while !task_b.latch.probe() {
                 if !try_execute_one(wk) {
-                    wait_round::<ScopedSystem<M>>(&mut rounds);
+                    wait_round::<ScopedSystem<M>>(&mut rounds, M::WAIT_DUTY_INTERVAL);
                 }
             }
             task_b.take_result()
