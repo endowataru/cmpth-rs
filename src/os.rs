@@ -130,12 +130,53 @@ impl<T: Send + 'static> JoinHandleLike<T> for std::thread::JoinHandle<T> {
 // that `get` — on the spawn/join hot path via `UltWorker::current()` — is a
 // TLS base load plus an indexed pointer load, with no borrow bookkeeping and
 // no lazy-init branches beyond the slot lookup.  One slot is consumed per
-// scheduler level; 16 covers any realistic nesting depth.
-const OS_TLS_MAX_SLOTS: usize = 16;
+// system the process uses; the systems after the first `FAST_SLOTS` find
+// theirs in a growable table, a little slower.
+const FAST_SLOTS: usize = 16;
 
 thread_local! {
-    static OS_TLS_SLOTS: [std::cell::Cell<*mut ()>; OS_TLS_MAX_SLOTS] =
-        const { [const { std::cell::Cell::new(std::ptr::null_mut()) }; OS_TLS_MAX_SLOTS] };
+    static OS_TLS_SLOTS: [std::cell::Cell<*mut ()>; FAST_SLOTS] =
+        const { [const { std::cell::Cell::new(std::ptr::null_mut()) }; FAST_SLOTS] };
+
+    /// The slots from `FAST_SLOTS` on.
+    static MORE_SLOTS: std::cell::RefCell<Vec<*mut ()>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn slot_get(slot: usize) -> *mut () {
+    OS_TLS_SLOTS.with(|v| match v.get(slot) {
+        Some(c) => c.get(),
+        None => more_get(slot - FAST_SLOTS),
+    })
+}
+
+#[inline]
+fn slot_set(slot: usize, p: *mut ()) {
+    OS_TLS_SLOTS.with(|v| match v.get(slot) {
+        Some(c) => c.set(p),
+        None => more_set(slot - FAST_SLOTS, p),
+    })
+}
+
+/// Null for a slot never set, and once the exiting thread's table is gone.
+#[cold]
+#[inline(never)]
+fn more_get(i: usize) -> *mut () {
+    MORE_SLOTS.try_with(|v| v.borrow().get(i).copied()).ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[cold]
+#[inline(never)]
+fn more_set(i: usize, p: *mut ()) {
+    let done = MORE_SLOTS.try_with(|v| {
+        let mut v = v.borrow_mut();
+        if v.len() <= i {
+            v.resize(i + 1, std::ptr::null_mut());
+        }
+        v[i] = p;
+    });
+    // Without the table every slot reads as null already.
+    assert!(done.is_ok() || p.is_null(), "cmpth: a system was started while its OS thread exits");
 }
 
 static NEXT_OS_TLS_SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -190,7 +231,6 @@ impl<T> OsTls<T> {
                 return cur;
             }
             let candidate = NEXT_OS_TLS_SLOT.fetch_add(1, Ordering::Relaxed);
-            assert!(candidate < OS_TLS_MAX_SLOTS, "cmpth: too many OsTls slots (max {OS_TLS_MAX_SLOTS})");
             if self
                 .anchor
                 .index
@@ -225,13 +265,13 @@ impl<T: 'static> TlsSlot<T> for OsTls<T> {
     #[inline(never)]
     fn get(&self) -> *mut T {
         let slot = self.slot();
-        OS_TLS_SLOTS.with(|v| v[slot].get()).cast()
+        slot_get(slot).cast()
     }
 
     #[inline(never)]
     fn set(&self, p: *mut T) {
         let slot = self.slot();
-        OS_TLS_SLOTS.with(|v| v[slot].set(p.cast()));
+        slot_set(slot, p.cast());
     }
 
     // Safe to inline: callers of this method (see the trait doc comment)
@@ -241,7 +281,7 @@ impl<T: 'static> TlsSlot<T> for OsTls<T> {
     #[inline]
     fn get_inline(&self) -> *mut T {
         let slot = self.slot();
-        OS_TLS_SLOTS.with(|v| v[slot].get()).cast()
+        slot_get(slot).cast()
     }
 
     // Resolve the array index now, single-threaded, before any worker OS

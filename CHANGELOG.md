@@ -87,6 +87,8 @@ without a deprecation cycle (see README "Status").
 
 ### Fixed
 
+- A process could use at most 16 systems on OS threads; the 17th panicked.
+  There is no limit now.
 - Yielding tasks of different workers could take several times as long, in
   some processes only: the workers' deferred queues shared a cache line.
 - A task may be joined, awaited or dropped from a task of another pool of
