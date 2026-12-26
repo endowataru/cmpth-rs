@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use crossbeam_utils::CachePadded;
+
 use crate::resumable::common::duty::GlobalDuties;
 use crate::traits::{DutyLike, PeriodicDuty};
 use crate::traits::{PostConfig, PostOptions, PostConsumer, PostDelegator, Ticket};
@@ -34,7 +36,6 @@ use crate::traits::{PostConfig, PostOptions, PostConsumer, PostDelegator, Ticket
 // ---------------------------------------------------------------------------
 
 /// The part of a slot its thread writes.
-#[repr(align(128))]
 struct Hot {
     /// Post count, written only by the slot's thread (`Release`).
     mark: AtomicU64,
@@ -44,15 +45,14 @@ struct Hot {
 }
 
 /// The part only the server touches.
-#[repr(align(128))]
 struct Cold {
     /// The count the last serve covered.
     seen: UnsafeCell<u64>,
 }
 
 struct Slot {
-    hot: Hot,
-    cold: Cold,
+    hot: CachePadded<Hot>,
+    cold: CachePadded<Cold>,
     producer: u32,
     /// Registration list; fixed once linked.
     next: *const Slot,
@@ -98,8 +98,8 @@ impl Producers {
     #[cold]
     fn register(&self) -> *const Slot {
         let s = Box::into_raw(Box::new(Slot {
-            hot: Hot { mark: AtomicU64::new(0), queued: AtomicBool::new(false), next_pending: AtomicPtr::new(null_mut()) },
-            cold: Cold { seen: UnsafeCell::new(0) },
+            hot: CachePadded::new(Hot { mark: AtomicU64::new(0), queued: AtomicBool::new(false), next_pending: AtomicPtr::new(null_mut()) }),
+            cold: CachePadded::new(Cold { seen: UnsafeCell::new(0) }),
             producer: self.count.fetch_add(1, Ordering::Relaxed),
             next: std::ptr::null(),
         }));
