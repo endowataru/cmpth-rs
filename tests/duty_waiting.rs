@@ -4,7 +4,7 @@
 //! meanwhile, with no pool of the program's own.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{duty_fn, BlockOnSystem, DutyClock, DutyHandleLike, DutyService, DutySystem, ParkDualTaskSystem, StackfulSyncSystem, WaitingDutySystem};
@@ -12,6 +12,23 @@ use cmpth::traits::StackfulMutex;
 
 type Sys = ParkDualTaskSystem;
 type D = <Sys as DutySystem>::Duties;
+
+/// How long a run waits for the other one, on however slow a machine.
+const MEET_LIMIT: Duration = Duration::from_secs(5);
+
+/// One of two runs that must wait at once: wait, by `sleep`, until the
+/// other has started as well.  False if it never did.
+fn meet(started: &AtomicU32, sleep: impl Fn()) -> bool {
+    started.fetch_add(1, Ordering::AcqRel);
+    let t0 = Instant::now();
+    while started.load(Ordering::Acquire) < 2 {
+        if t0.elapsed() > MEET_LIMIT {
+            return false;
+        }
+        sleep();
+    }
+    true
+}
 
 #[test]
 fn waiting_duty_suspends() {
@@ -145,27 +162,27 @@ cmpth::impl_with_defaults! {
 }
 
 /// Two waiting duties wait at once: registered in a pool whose workers
-/// are busy yielding, each run sleeps 50 ms, and both end well before 100
-/// ms: they are tasks of the pool.  The pool shuts down only once they
-/// ended.
+/// are busy yielding, each run waits until the other has started: they are
+/// tasks of the pool.  The pool shuts down only once they ended.
 #[test]
 fn waiting_duties_wait_at_once() {
     use cmpth::{SpawnableStackfulTaskSystem, StackfulBuilder, StackfulInitSystem};
     type OD = <Own as DutySystem>::Duties;
     let ends = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mk = |ends: Arc<std::sync::Mutex<Vec<Instant>>>| {
+    let started = Arc::new(AtomicU32::new(0));
+    let mk = move |ends: Arc<std::sync::Mutex<Vec<bool>>>| {
         let mut once = true;
+        let started = Arc::clone(&started);
         duty_fn(move |_now| {
             if std::mem::take(&mut once) {
-                Own::block_on(Own::sleep(Duration::from_millis(50)));
-                ends.lock().unwrap().push(Instant::now());
+                let met = meet(&started, || Own::block_on(Own::sleep(Duration::from_millis(5))));
+                ends.lock().unwrap().push(met);
             }
             None
         })
     };
     let e2 = Arc::clone(&ends);
-    let (t0, a, b) = Own::builder().workers(2).run(move || {
-        let t0 = Instant::now();
+    let (a, b) = Own::builder().workers(2).run(move || {
         let a = Own::register_sync_waiting(Some(<OD as DutyService>::Clock::now()), mk(Arc::clone(&e2)));
         let b = Own::register_sync_waiting(Some(<OD as DutyService>::Clock::now()), mk(Arc::clone(&e2)));
         let hs: Vec<_> = (0..2)
@@ -181,13 +198,12 @@ fn waiting_duties_wait_at_once() {
         for h in hs {
             h.join().unwrap();
         }
-        (t0, a, b)
+        (a, b)
     });
     // The pool waited for both runs.
     let ends = ends.lock().unwrap().clone();
     assert_eq!(ends.len(), 2, "the pool shut down before its duty tasks ended");
-    let e = *ends.iter().max().unwrap() - t0;
-    assert!(e < Duration::from_millis(95), "two 50 ms waits took {e:?}: one after the other");
+    assert!(ends.iter().all(|met| *met), "the waits ran one after the other");
     let (sa, sb) = (a.stats(), b.stats());
     drop(a);
     drop(b);
@@ -283,31 +299,32 @@ fn seated_keeper_runs_duty_tasks() {
     use cmpth::{StackfulBuilder, StackfulInitSystem};
     type OD = <Own2 as DutySystem>::Duties;
     let ends = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mk = |ends: Arc<std::sync::Mutex<Vec<(Instant, std::thread::ThreadId)>>>| {
+    let started = Arc::new(AtomicU32::new(0));
+    let mk = move |ends: Arc<std::sync::Mutex<Vec<(bool, std::thread::ThreadId)>>>| {
         let mut once = true;
+        let started = Arc::clone(&started);
         duty_fn(move |_now| {
             if std::mem::take(&mut once) {
-                Own2::block_on(Own2::sleep(Duration::from_millis(30)));
-                ends.lock().unwrap().push((Instant::now(), std::thread::current().id()));
+                let met = meet(&started, || Own2::block_on(Own2::sleep(Duration::from_millis(5))));
+                ends.lock().unwrap().push((met, std::thread::current().id()));
             }
             None
         })
     };
     let e2 = Arc::clone(&ends);
-    let (t0, me, a, b) = Own2::builder().workers(1).run(move || {
+    let (me, a, b) = Own2::builder().workers(1).run(move || {
         let me = std::thread::current().id();
         let t0 = Instant::now();
         let a = Own2::register_sync_waiting(Some(<OD as DutyService>::Clock::now()), mk(Arc::clone(&e2)));
         let b = Own2::register_sync_waiting(Some(<OD as DutyService>::Clock::now()), mk(Arc::clone(&e2)));
         while e2.lock().unwrap().len() < 2 {
-            assert!(t0.elapsed() < Duration::from_secs(5), "the duty tasks never ran");
+            assert!(t0.elapsed() < 3 * MEET_LIMIT, "the duty tasks never ran");
             std::hint::spin_loop();
         }
-        (t0, me, a, b)
+        (me, a, b)
     });
     let ends = ends.lock().unwrap().clone();
-    let e = ends.iter().map(|x| x.0).max().unwrap() - t0;
-    assert!(e < Duration::from_millis(55), "two 30 ms waits took {e:?}");
+    assert!(ends.iter().all(|x| x.0), "the waits ran one after the other");
     assert!(ends.iter().all(|x| x.1 != me), "a run resumed on the busy worker");
     assert_eq!(a.stats().keeper_polls + b.stats().keeper_polls, 2);
     drop(a);
