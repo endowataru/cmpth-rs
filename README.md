@@ -225,7 +225,7 @@ yourself — the escape hatch for when their fixed shape doesn't fit, since
 every component they wire up is a public trait you can implement directly.
 
 Names follow one rule: a trait that only chooses types and constants at
-compile time is a `*Config` (`UltConfig`, `PostConfig`);
+compile time is a `*Config` (`UltConfig`, `PostConfig`, `IdleConfig`);
 a struct of values set at run time is a `*Options` (`DutyOptions`,
 `PostOptions`); a trait whose methods the scheduler calls to decide
 something is a `*Policy` (`IdlePolicy`, `StealPolicy`, `DispatchPolicy`).
@@ -300,7 +300,8 @@ the examples do, not that way.
 - Mutex, condvar, barrier, and delegation primitives (MCS, combining,
   post delegators), all generic over the threading system
 - Idle policies: spin (`SpinIdle`), or park the OS thread with a capped
-  number of searching workers (`SearchIdle`, as Go and Tokio do)
+  number of searching workers (`SearchIdle`, as Go and Tokio do); their
+  spin counts and time limits are set through `IdleConfig`
 - Swappable victim selection (`StealPolicy`), dispatch order
   (`DispatchPolicy`), scheduler observers (`SchedObserver`) and
   per-worker start/stop hooks (`WorkerHooks`: CPU pinning, background QoS)

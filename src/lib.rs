@@ -44,7 +44,8 @@ pub use resumable::stackful::desc::{StackfulOnlyTaskDesc, StackfulTaskDesc};
 pub use resumable::stackless::desc::{AsyncTaskDesc, StacklessOnlyTaskDesc};
 pub use resumable::common::external_queue::{ExternalQueue, PollerUltQueue, StealPathQueue};
 pub use resumable::common::idle::{
-    CondvarWait, FixedCap, FutexWait, GoCap, HalfCap, IdlePolicy, ParkIdle, ParkWait, SearchCap, SearchIdle, SpinIdle,
+    CondvarWait, DefaultIdleConfig, FixedCap, FutexWait, GoCap, HalfCap, IdleConfig, IdlePolicy, ParkIdle, ParkWait,
+    SearchCap, SearchIdle, SpinIdle,
 };
 pub use resumable::common::lookup::{CurrentLookup, TlsCurrent};
 pub use resumable::common::steal::{RandomSteal, RandomSweepSteal, StealPolicy, SweepSteal};
