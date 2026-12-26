@@ -3,6 +3,8 @@
 
 use std::marker::PhantomData;
 
+use std::time::Duration;
+
 use cmpth::{
     DualTaskDesc, HybridRunQueue, InlineTlsCurrent, JoinHandleLike, NativeContext, OsSystem,
     ScopedStackfulTaskSystem, SpawnableStackfulTaskSystem, SpinIdle, StackfulBuilder,
@@ -26,6 +28,7 @@ cmpth::impl_with_defaults! {
     impl cmpth::UltConfig for Stackful {
         type Idle = cmpth::SearchIdle;
         const STACK_SIZE: usize = 128 * 1024;
+        const DEFERRED_YIELD_INTERVAL: Duration = Duration::ZERO;
     }
 }
 
@@ -52,6 +55,7 @@ cmpth::impl_with_defaults! {
     impl cmpth::ScopedConfig for Scoped {
         type Idle = cmpth::ParkIdle;
         type Duties = cmpth::NoDuties;
+        const WAIT_DUTY_INTERVAL: u32 = 3;
     }
 }
 
@@ -70,6 +74,11 @@ fn defaults_and_overrides() {
     same::<<Stackful as UltConfig>::ExternalQueue, cmpth::StealPathQueue<StackfulOnlyTaskDesc<Stackful>>>();
     same::<<Stackful as UltConfig>::PostConfig, cmpth::DefaultPostConfig>();
     assert_eq!(<Stackful as UltConfig>::STACK_SIZE, 128 * 1024);
+    assert_eq!(<Stackful as cmpth::WorkerSystem>::DEFERRED_YIELD_INTERVAL, Duration::ZERO);
+    assert_eq!(
+        <UltDualSystem<Dual> as cmpth::WorkerSystem>::DEFERRED_YIELD_INTERVAL,
+        <Dual as UltDualConfig>::DEFERRED_YIELD_INTERVAL,
+    );
 
     same::<<Dual as UltDualConfig>::Base, cmpth::DefaultDualTaskSystem>();
     same::<<Dual as UltDualConfig>::RunQueue, HybridRunQueue<SuspendedTaskToken<DualTaskDesc<UltDualSystem<Dual>>>>>();

@@ -230,6 +230,14 @@ serve work that only polling can drive (61 commits since 0.4.0).
   takes a `CombiningConfig`; a nonzero `K::BOUND` makes the holder hand
   the lock to the next queued caller after serving that many requests of
   others (`DefaultCombining`: 0, no bound).
+- **More of the scheduler's numbers can be set**, with the previous values
+  as defaults: `UltConfig::DEFERRED_YIELD_INTERVAL` and
+  `UltDualConfig::DEFERRED_YIELD_INTERVAL` (10 us: how often a worker with
+  only deferred tasks yields its base thread),
+  `ScopedConfig::WAIT_DUTY_INTERVAL` (64: how often a task waiting for a
+  stolen branch runs the duties), and `McsMutexConfig::YIELD_INTERVAL` (64:
+  how often an unlock that waits for the next owner yields), the config
+  being `McsMutex`'s last type parameter.
 - Plain OS threads (not workers) can wait on `DualResumable`;
   `OsSuspendedThread` implements `StackfulResumable`, so the delegators
   also run on `OsSystem`.

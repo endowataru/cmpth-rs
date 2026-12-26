@@ -142,6 +142,10 @@ pub trait WorkerSystem: Sized + Send + Sync + 'static {
     /// itself to a CPU, say).
     type Hooks: crate::traits::component::worker_hooks::WorkerHooks;
 
+    /// While a worker has only deferred tasks (ULTs that wait by calling
+    /// `yield_now`), how often it lets its base thread's other threads run.
+    const DEFERRED_YIELD_INTERVAL: std::time::Duration = crate::resumable::common::worker_core::DEFERRED_YIELD_INTERVAL;
+
     /// The concrete worker type driving this scheduler. Every system today
     /// sets this to [`UltWorker<Self>`](crate::resumable::common::worker::UltWorker) — kept as its own associated type
     /// (rather than [`worker_tls`](Self::worker_tls)/[`CurrentLookup`]

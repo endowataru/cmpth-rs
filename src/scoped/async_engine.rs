@@ -212,7 +212,7 @@ fn drive<M: ScopedConfig, Fut: Future + ?Sized>(mut fut: Pin<&mut Fut>) -> Fut::
             }
         }
         if !try_execute_one::<M>(wk) {
-            wait_round::<ScopedSystem<M>>(&mut rounds);
+            wait_round::<ScopedSystem<M>>(&mut rounds, M::WAIT_DUTY_INTERVAL);
         }
     }
 }
