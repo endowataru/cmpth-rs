@@ -18,7 +18,7 @@
 //! a schedulable ULT, migratable like any other.
 //!
 //! [`init`] mirrors this with this crate's own primitives:
-//! [`ContextSwitcher::suspend_to_new`] is the same child-first-fork
+//! [`suspend_to_new`](crate::resumable::stackful::worker::ContextSwitcher::suspend_to_new) is the same child-first-fork
 //! primitive [`spawn`](crate::resumable::stackful::thread::spawn) uses; its
 //! "child" here is the scheduler loop.
 //!
@@ -72,19 +72,19 @@ use std::sync::Arc;
 use crate::traits::common::TlsSlot;
 use crate::traits::stackful::{JoinHandleLike, SpawnableStackfulTaskSystem};
 use crate::traits::system::stackful::{StackfulBuilder, StackfulInitSystem};
-use crate::resumable::common::desc::{HasExternalQueue, RunningTaskToken, SuspendedTaskToken, TaskDescAlloc};
+use crate::resumable::common::desc::{RunningTaskToken, SuspendedTaskToken};
 use crate::resumable::common::external_queue::ExternalQueue;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::common::scheduler::{recursion_pool_threshold, worker_idle_loop, worker_loop, Scheduler};
+use crate::resumable::stackful::loop_stack::{loop_on_task, start_loop, thread_desc, LoopPlan};
 use crate::resumable::common::worker_core::PoolCore;
 use crate::resumable::common::system::WorkerSystem;
-use crate::resumable::common::stack::{StackAlloc as _, StackMem, UltStackMemory as _};
-use crate::resumable::common::thread::{align_down, JoinHandle};
+use crate::resumable::common::thread::JoinHandle;
 use crate::resumable::common::worker::{LocalQueue, UltWorker, WorkerOps};
-use crate::resumable::stackful::desc::{HasCtx, StackfulTaskDesc};
+use crate::resumable::stackful::desc::StackfulTaskDesc;
 use crate::resumable::stackful::system::StackfulSchedulerSystem;
 use crate::resumable::stackful::duty_seat::Seat;
-use crate::resumable::stackful::worker::{ContextSwitcher, StackfulWorker};
+use crate::resumable::stackful::worker::StackfulWorker;
 
 // ---------------------------------------------------------------------------
 // InitState
@@ -204,15 +204,7 @@ where
     // `spawn`'s/`fork_parent_first`'s identical setup for any freshly built
     // ctx-bearing descriptor (a no-op for a plain stackful-only `Owned`,
     // load-bearing for a dual system's ctx/poll_fn union).
-    let mut caller_desc = S::Desc::alloc_with(StackMem::None, false);
-    {
-        // SAFETY: `caller_desc` is a fresh local value nobody else has a
-        // pointer to yet — trivially exclusive.
-        let mut token = unsafe { SuspendedTaskToken::from_raw(&mut caller_desc as *mut S::Desc) };
-        token.commit_as_ctx();
-        token.set_external_queue(&shared.external_queue as *const _);
-        let _ = token.into_raw();
-    }
+    let caller_desc = thread_desc::<S>(&shared);
     let state = Arc::new(InitState { caller_desc, dest_cont: Cell::new(None) });
 
     // Bootstrap worker 0 on the calling OS thread: TLS + `cur_task` = the
@@ -234,34 +226,18 @@ where
     let handles: Vec<_> = (1..num_workers)
         .map(|i| {
             let shared = Arc::clone(&shared);
-            S::Base::spawn(move || worker_loop(&shared.workers[i], &shared))
+            S::Base::spawn(move || {
+                let run_loop = if S::POLLS_MAY_SUSPEND { loop_on_task } else { worker_idle_loop };
+                worker_loop(&shared.workers[i], run_loop)
+            })
         })
         .collect();
 
-    // A real stack for the scheduler loop to run on — separate from any
-    // descriptor's own stack storage, since the loop's *identity*
-    // descriptor is `wk0.root_desc()`, which (like every worker's
-    // `root_desc()`) never owns real stack storage of its own. Freed by
-    // `Drop`ping it from the `exit_to_cont` callback below, once the loop
-    // has switched off of it for good.
-    let sched_stack = S::StackAlloc::alloc_stack(stack_size);
-    let exec_top = align_down(sched_stack.stack_top() as usize, 16) as *mut u8;
-    let root_desc_ptr = wk0.root_desc() as *const S::Desc as *mut S::Desc;
-
     let state2 = Arc::clone(&state);
     let shared3 = Arc::clone(&shared);
-    let scheduler_loop = move |wk: &UltWorker<S>, prev: SuspendedTaskToken<S::Desc>| {
-        // Running on the scheduler loop's own fresh stack now, as
-        // `wk0.root_desc()` (see this module's doc comment for why).
-        // `prev` is the *calling* OS thread's own continuation — publish it
-        // as an ordinary, stealable task, same as C++
-        // `on_fork_child_first`'s `wk.local_push_top(parent_cont)` — this
-        // is the moment `init`'s caller becomes a schedulable ULT.
-        wk.push(prev.into());
-
-        // Ordinary dispatch loop, same one every worker OS thread runs,
-        // until `StackfulInit::drop` sets `finished`.
-        worker_idle_loop(wk, &shared3);
+    // What follows the loop, on whichever stack it ends (see `loop_stack`).
+    let end = Box::new(move |wk: &UltWorker<S>| {
+        wk.hooks_slot().stop(&shared3.pool.hooks);
 
         // Join the other workers' OS threads — mirrors C++
         // `on_fork_root`'s `finish_workers()`.
@@ -285,32 +261,14 @@ where
         let dest = state2.dest_cont.take()
             .expect("cmpth: scheduler loop finished before the initializer's Drop populated dest_cont");
 
-        // This frame never returns (the switch below abandons its stack),
-        // so nothing it owns is ever dropped unless it is dropped here: the
-        // two `Arc`s would keep the whole scheduler (workers, task pools,
-        // their stacks) alive forever, leaking it on every init/drop.
-        // `StackfulInit` still holds its own references, so neither is the
-        // last one and `wk` stays valid.
-        drop(shared3);
-        drop(state2);
-
-        // Abandon the loop's own context and switch into the parked
-        // teardown continuation — mirrors C++ `on_fork_root`'s
-        // `exit_to_cont`/`on_root_exit`: free the loop's own (now
-        // permanently abandoned) stack on the *destination* stack, since
-        // nothing needs the old one anymore.
-        wk.exit_to_cont(dest, move |_wk| {
-            drop(sched_stack);
-        });
-    };
-    // SAFETY: `root_desc_ptr` points at `wk0.root_desc()`, embedded by
-    // value in `UltWorker` and, same as `worker_loop`'s identical
-    // reasoning, never wrapped in a token before this — the first token
-    // ever constructed for it, so exclusivity is trivial. `wk0`'s
-    // `cur_task` was set to `state.caller_desc`'s token immediately above,
-    // satisfying `suspend_to_new`'s implicit contract that a task is
-    // currently running to be captured as `prev`.
-    unsafe { wk0.suspend_to_new(exec_top, root_desc_ptr, scheduler_loop) };
+        // `StackfulInit` still holds its own references to `shared` and
+        // `state`, so dropping ours here leaves `wk` valid.
+        dest
+    });
+    wk0.hooks_slot().start(&shared.pool.hooks, 0, num_workers);
+    // The caller becomes an ordinary, stealable task: the moment `init`'s
+    // caller becomes a schedulable ULT.
+    start_loop(wk0, LoopPlan { end }, |wk, prev| wk.push(prev.into()));
 
     // Resumed here once something — typically the very scheduler loop just
     // forked above, but any worker's `next_or_root` may get there first —

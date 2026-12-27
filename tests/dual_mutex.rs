@@ -105,30 +105,3 @@ fn dual_flavor_from_both_sync_and_async() {
         assert_eq!(*StackfulMutex::lock(&*m), 16 * 100 * 2);
     });
 }
-
-#[test]
-fn sync_wait_from_inside_async_poll_panics_cleanly() {
-    // Calling the StackfulResumable-flavored operation from inside a
-    // spawn_async task's poll() must be caught, not silently corrupt the
-    // worker's own dispatch-loop stack. This exercises the cur_task.is_root
-    // guard added in place of an explicit OnUlt token
-    // (docs/sync-async-unification.md). Like spawn_async_panic_propagates,
-    // the panic is caught by the scheduler and surfaces via `join()`
-    // returning `Err`, not as a test-thread unwind.
-    use cmpth::traits::StackfulResumable;
-    run(1, || {
-        let h = spawn_async(async {
-            let slot: DualResumable<DefaultDualTaskSystem> = Default::default();
-            // Misuse: this must panic, not attempt a real context switch on
-            // top of run_async_poll's shared stack.
-            StackfulResumable::wait_with(&slot, || {});
-        });
-        let err = h.join().expect_err("expected the cur_task.is_root guard to panic");
-        let msg = err
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("");
-        assert!(msg.contains("outside a real ULT"), "unexpected panic message: {msg:?}");
-    });
-}

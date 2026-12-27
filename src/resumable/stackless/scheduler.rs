@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::traits::common::TlsSlot;
 use crate::traits::stackful::{JoinHandleLike, SpawnableStackfulTaskSystem};
-use crate::resumable::common::scheduler::{recursion_pool_threshold, worker_loop, Scheduler};
+use crate::resumable::common::scheduler::{recursion_pool_threshold, worker_idle_loop, worker_loop, Scheduler};
 use crate::resumable::common::worker_core::PoolCore;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::stackless::system::StacklessSchedulerSystem;
@@ -86,11 +86,11 @@ where
     let handles: Vec<_> = (1..num_workers)
         .map(|i| {
             let shared = Arc::clone(&shared);
-            S::Base::spawn(move || worker_loop(&shared.workers[i], &shared))
+            S::Base::spawn(move || worker_loop(&shared.workers[i], worker_idle_loop))
         })
         .collect();
 
-    worker_loop(&shared.workers[0], &shared);
+    worker_loop(&shared.workers[0], worker_idle_loop);
 
     for h in handles {
         h.join();

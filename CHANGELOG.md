@@ -122,6 +122,13 @@ without a deprecation cycle (see README "Status").
       `PeriodicDuty<S::Duties>`.
     - `DutyRegistry::duty` / `on_demand`, replaced by
       `DutyRegistry::register`.
+- **In a dual system, an async task's poll may use stackful operations**
+  (`spawn`, `join`, `yield_now`, `parallel_call`, `block_on`, blocking
+  locks).  The poll is suspended and resumed like a ULT, on any worker,
+  and its worker goes on with other tasks.  Before, some such calls
+  panicked, and a `spawn` could hand the worker's scheduler loop to
+  another worker.  The async task itself makes no progress meanwhile, so
+  the async forms remain the better choice where there is one.
 - **A task's `yield_now` runs the ready duties**, and a worker whose
   yields find no ordinary work acts as idle: it yields its base thread
   once such yields have gone on for 10 µs, and deferring a task there no longer wakes a

@@ -13,7 +13,7 @@ use crate::traits::stackful::{CondSwitchFnLike, Context, ContextPolicy, RestoreF
 use crate::resumable::common::deque::{Steal, WorkerRunQueue};
 use crate::resumable::common::dispatch::{DispatchPolicy, Site, TaskSources};
 use crate::resumable::common::observe::SchedObserver;
-use crate::resumable::common::worker::{LocalQueue, TaskPool, UltWorker, WorkerOps};
+use crate::resumable::common::worker::{DescWorkerOps, LocalQueue, TaskPool, UltWorker};
 use crate::resumable::common::system::{PoolSystem, ReclaimableDesc, RunnableItem, WorkerSystem};
 use crate::resumable::stackful::system::StackfulWorkerSystem;
 use crate::resumable::common::desc::{RunningTaskToken, SuspendedTaskToken, TaskDescCore};
@@ -92,6 +92,15 @@ where
     /// here.
     fn next_or_root(&self) -> SuspendedTaskToken<S::Desc>;
 
+    /// Before the current task suspends or is published as a parent.
+    /// Forwards to [`StackfulWorkerSystem::own_stack`].
+    #[doc(hidden)]
+    fn own_stack(&self);
+
+    /// Whether `own_stack` has anything to do.
+    #[doc(hidden)]
+    fn polls_here(&self) -> bool;
+
     /// Store the scheduler-loop context as the root continuation.
     fn set_root_cont(&self, c: SuspendedTaskToken<S::Desc>);
 }
@@ -103,26 +112,30 @@ where
 /// Scheduler-level operations that only make sense with a real, switchable
 /// stack: suspending the calling ULT and resuming whatever's next.
 pub trait StackfulWorker<S: StackfulWorkerSystem + PoolSystem>:
-    WorkerOps<S> + ContextSwitcher<S> + StackfulLocalQueue<S>
+    DescWorkerOps<S> + ContextSwitcher<S> + StackfulLocalQueue<S>
 where
     S::Desc: StackfulTaskDesc,
     S::SuspendedToken: From<SuspendedTaskToken<S::Desc>>,
 {
     /// Suspend to the next continuation from the local deque / root.
+    #[inline]
     fn suspend_to_sched<F>(&self, f: F) -> &Self
     where
         F: FnOnce(&Self, SuspendedTaskToken<S::Desc>),
     {
+        self.own_stack();
         let next = self.next_or_root();
         self.suspend_to_cont(next, f)
     }
 
     /// Conditionally suspend to the scheduler.  On cancellation the popped
     /// continuation is returned to its source (deque top or root slot).
+    #[inline]
     fn cond_suspend_to_sched<F>(&self, f: F) -> &Self
     where
         F: FnOnce(&Self, &mut Option<SuspendedTaskToken<S::Desc>>),
     {
+        self.own_stack();
         let mut next = Some(self.next_or_root());
         let wk = self.cond_suspend_to_cont(&mut next, f);
         if let Some(c) = next.take() {
@@ -136,6 +149,7 @@ where
     }
 
     /// Terminate the current task and switch to the scheduler.
+    #[inline]
     fn exit_to_sched<F>(&self, f: F) -> !
     where
         F: FnOnce(&Self),
@@ -306,6 +320,18 @@ where
         S::next_or_root(self)
     }
 
+    #[inline(always)]
+    fn own_stack(&self) {
+        if self.polls_here() {
+            S::own_stack(self);
+        }
+    }
+
+    #[inline(always)]
+    fn polls_here(&self) -> bool {
+        S::POLLS_MAY_SUSPEND && !self.polling_async.get().is_null()
+    }
+
     fn set_root_cont(&self, cont: SuspendedTaskToken<S::Desc>) {
         debug_assert!(cont.is_root());
         let old = self.root_cont.replace(Some(cont));
@@ -406,7 +432,7 @@ where
 
 // --- StackfulWorker ---
 
-impl<S: StackfulWorkerSystem + PoolSystem, W: WorkerOps<S> + ContextSwitcher<S> + StackfulLocalQueue<S>> StackfulWorker<S> for W
+impl<S: StackfulWorkerSystem + PoolSystem, W: DescWorkerOps<S> + ContextSwitcher<S> + StackfulLocalQueue<S>> StackfulWorker<S> for W
 where
     S::Desc: StackfulTaskDesc,
     S::SuspendedToken: From<SuspendedTaskToken<S::Desc>>,

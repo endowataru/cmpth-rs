@@ -300,7 +300,6 @@ where
 {
     let me = wk.num();
     let mut ep = <S::Idle as IdlePolicy>::Episode::default();
-    wk.hooks_slot().start(&pool.hooks, me, pool.stealers.len());
     while !pool.finished.load(Ordering::Acquire) {
         match next_task::<S, _>(wk, &external, Site::Loop) {
             Steal::Success(c) => {
@@ -313,7 +312,6 @@ where
             }
         }
     }
-    wk.hooks_slot().stop(&pool.hooks);
 }
 
 /// The default of [`WorkerSystem::DEFERRED_YIELD_INTERVAL`] and of the

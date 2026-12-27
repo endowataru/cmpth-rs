@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use crate::traits::common::TlsSlot;
 use crate::resumable::common::external_queue::ExternalQueue;
 use crate::resumable::common::system::{PoolSystem, SchedulerSystem, WorkerSystem};
-use crate::resumable::common::worker::UltWorker;
+use crate::resumable::common::worker::{LocalQueue, UltWorker};
 use crate::resumable::common::worker_core::{idle_loop, PoolCore};
 
 /// State shared by all workers of one scheduler instance. Worker-layer
@@ -105,9 +105,12 @@ pub(crate) fn recursion_pool_threshold<S: PoolSystem>() -> Layout {
 unsafe impl<S: SchedulerSystem> Send for Scheduler<S> {}
 unsafe impl<S: SchedulerSystem> Sync for Scheduler<S> {}
 
-/// `shared` is an explicit parameter, not read back out of `wk` — every
-/// caller already holds the `Scheduler<S>` it just built or was handed.
-pub(crate) fn worker_loop<S>(wk: &UltWorker<S>, shared: &Scheduler<S>)
+/// What the thread of a worker runs until the pool finishes.
+///
+/// `run_loop` is [`worker_idle_loop`], or something that runs it on another
+/// stack: called with the worker's root descriptor as its current task, and
+/// returns so.
+pub(crate) fn worker_loop<S>(wk: &UltWorker<S>, run_loop: fn(&UltWorker<S>))
 where
     S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
 {
@@ -123,26 +126,22 @@ where
     };
     wk.set_cur_task(root_task);
 
-    worker_idle_loop(wk, shared);
+    let pool = &wk.shared().pool;
+    wk.hooks_slot().start(&pool.hooks, wk.num(), pool.stealers.len());
+    run_loop(wk);
+    wk.hooks_slot().stop(&pool.hooks);
 
     S::worker_tls().set(std::ptr::null_mut());
 }
 
-/// The idle/dispatch loop itself, factored out of [`worker_loop`] so the
-/// stackful initializer (`resumable::stackful::init`) can drive it on a
-/// bootstrap it sets up differently: TLS is already pointed at `wk` and
-/// `cur_task` is already populated (by the child-first fork's switch shim,
-/// not by the two lines above) before that caller ever reaches this
-/// function, and TLS teardown happens later too (on whichever OS thread
-/// ends up running the initializer's `Drop`, not necessarily this one) — so
-/// neither belongs inside this shared core.
-///
-/// `shared` is an explicit parameter, not read back out of `wk` — every
-/// caller already holds the `Scheduler<S>` it just built or was handed.
-pub(crate) fn worker_idle_loop<S>(wk: &UltWorker<S>, shared: &Scheduler<S>)
+/// The idle/dispatch loop itself, on whichever stack: the thread's own, or
+/// one the loop can leave (`resumable::stackful::loop_stack`).  A worker may
+/// go through it more than once, so its start and stop are the caller's.
+pub(crate) fn worker_idle_loop<S>(wk: &UltWorker<S>)
 where
     S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
 {
+    let shared = wk.shared();
     idle_loop::<S, _>(wk, &shared.pool, || {
         shared.external_queue.try_pop().or_else(|| shared.duty.queue.try_pop()).map(S::SuspendedToken::from)
     });
