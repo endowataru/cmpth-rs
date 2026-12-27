@@ -1,0 +1,53 @@
+name: Rerun unassigned jobs
+
+# GitHub cancels a job that no hosted runner picked up within about 15
+# minutes, which happens to the macOS jobs when runners are short.  This
+# reruns such jobs.  A run in which anything failed for another reason is
+# left alone.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    # The loop below follows the reruns, so only the first attempt starts it.
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      MAX_RERUNS: 5
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          for ((i = 1; i <= MAX_RERUNS; i++)); do
+            jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')
+            if [ -z "$jobs" ]; then
+              echo "Every job succeeded."
+              exit 0
+            fi
+            for job in $jobs; do
+              if ! gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message' \
+                  | grep -F "not acquired by Runner" > /dev/null; then
+                echo "Job $job did not fail for want of a runner; leaving the run alone."
+                exit 0
+              fi
+            done
+            echo "Rerun $i of $MAX_RERUNS."
+            gh run rerun "$RUN" --failed
+            # The run takes a moment to leave its completed state.
+            sleep 30
+            until [ "$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .status)" = completed ]; do
+              sleep 30
+            done
+          done
+          echo "Still no runner after $MAX_RERUNS reruns."
