@@ -388,7 +388,8 @@ impl ParkWait for CondvarWait {
     }
 }
 
-mod futex {
+/// Waits for a word to change (Linux futex, macOS `os_sync_wait_on_address`).
+pub(crate) mod futex {
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
 
@@ -408,19 +409,19 @@ mod futex {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn wait(a: &AtomicU32, seen: u32) {
+    pub(crate) fn wait(a: &AtomicU32, seen: u32) {
         unsafe { os_sync_wait_on_address(a.as_ptr() as *mut _, seen as u64, 4, 0) };
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn wait_timeout(a: &AtomicU32, seen: u32, t: Duration) {
+    pub(crate) fn wait_timeout(a: &AtomicU32, seen: u32, t: Duration) {
         // OS_CLOCK_MACH_ABSOLUTE_TIME
         let ns = (t.as_nanos() as u64).max(1);
         unsafe { os_sync_wait_on_address_with_timeout(a.as_ptr() as *mut _, seen as u64, 4, 0, 32, ns) };
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn wake(a: &AtomicU32, all: bool) {
+    pub(crate) fn wake(a: &AtomicU32, all: bool) {
         unsafe {
             if all {
                 os_sync_wake_by_address_all(a.as_ptr() as *mut _, 4, 0);
@@ -431,7 +432,7 @@ mod futex {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn wait(a: &AtomicU32, seen: u32) {
+    pub(crate) fn wait(a: &AtomicU32, seen: u32) {
         unsafe {
             libc::syscall(
                 libc::SYS_futex,
@@ -444,7 +445,7 @@ mod futex {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn wait_timeout(a: &AtomicU32, seen: u32, t: Duration) {
+    pub(crate) fn wait_timeout(a: &AtomicU32, seen: u32, t: Duration) {
         let ts = libc::timespec { tv_sec: t.as_secs() as libc::time_t, tv_nsec: t.subsec_nanos() as libc::c_long };
         unsafe {
             libc::syscall(libc::SYS_futex, a.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, seen, &ts as *const libc::timespec)
@@ -452,23 +453,23 @@ mod futex {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn wake(a: &AtomicU32, all: bool) {
+    pub(crate) fn wake(a: &AtomicU32, all: bool) {
         let n = if all { i32::MAX } else { 1 };
         unsafe { libc::syscall(libc::SYS_futex, a.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, n) };
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn wait(_a: &AtomicU32, _seen: u32) {
+    pub(crate) fn wait(_a: &AtomicU32, _seen: u32) {
         std::thread::yield_now();
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn wait_timeout(_a: &AtomicU32, _seen: u32, _t: Duration) {
+    pub(crate) fn wait_timeout(_a: &AtomicU32, _seen: u32, _t: Duration) {
         std::thread::yield_now();
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn wake(_a: &AtomicU32, _all: bool) {}
+    pub(crate) fn wake(_a: &AtomicU32, _all: bool) {}
 }
 
 #[derive(Default)]

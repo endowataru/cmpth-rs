@@ -424,6 +424,7 @@ impl<M: UltConfig> PoolSystem for M {
     // UltAsyncConfig's unused `Pool` in the other direction.
     type AsyncPool = crate::resumable::common::pool::SimplePool<M::Desc>;
     const ASYNC_POOL_SIZE: usize = 0;
+    const TASK_STACK_SIZE: usize = <M as UltConfig>::STACK_SIZE;
     // Never actually taken from: nothing calls `recurse` on a
     // stackful-only UltConfig system either. Mirrors `AsyncPool` above.
     type RecursionPool = crate::resumable::common::pool::ThresholdPool<crate::resumable::common::pool::BlockPool>;

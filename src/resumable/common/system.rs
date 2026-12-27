@@ -11,14 +11,14 @@ use crate::traits::stackful::{NestableSystem, SpawnableStackfulTaskSystem};
 use crate::resumable::common::deque::WorkerRunQueue;
 use crate::resumable::common::external_queue::ExternalQueue;
 use crate::resumable::common::idle::IdlePolicy;
-use crate::resumable::common::desc::{SuspendedTaskToken, TaskDescAlloc};
+use crate::resumable::common::desc::{RunningTaskToken, SuspendedTaskToken, TaskDescAlloc};
 use crate::resumable::common::lookup::CurrentLookup;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::common::steal::StealPolicy;
 use crate::resumable::common::dispatch::DispatchPolicy;
 use crate::resumable::common::observe::SchedObserver;
 use crate::resumable::common::duty::DutyDomain;
-use crate::resumable::common::worker::{LocalQueue, WorkerOps};
+use crate::resumable::common::worker::{LocalQueue, UltWorker, WorkerOps};
 
 /// Storage-related subset of [`SchedulerSystem`]: the descriptor type and
 /// the pools/external-queue that store and move it around. Split out as its
@@ -56,9 +56,27 @@ pub trait PoolSystem: Sized + Send + Sync + 'static {
     /// allocation (see [`DescPool::alloc`]).
     const ASYNC_POOL_SIZE: usize;
 
+    /// Default stack size of [`Pool`](Self::Pool)'s tasks; 0 for a system
+    /// without any.
+    const TASK_STACK_SIZE: usize = 0;
+
     /// Whether a `spawn_async` task's poll may suspend the stack it runs on:
     /// true if the system also has stackful operations (dual).
     const POLLS_MAY_SUSPEND: bool = false;
+
+    /// Run `body`, a scheduler loop that never returns, on the calling
+    /// thread for `wk`: on a stack it can leave, if polls may suspend it.
+    #[doc(hidden)]
+    fn loop_for_ever(wk: &UltWorker<Self>, body: fn(&UltWorker<Self>)) -> !
+    where
+        Self: WorkerSystem<Worker = UltWorker<Self>>,
+    {
+        // SAFETY: the worker's root descriptor, never in a token before: a
+        // worker runs one loop.
+        wk.set_cur_task(unsafe { RunningTaskToken::from_raw(wk.root_desc() as *const Self::Desc as *mut Self::Desc) });
+        body(wk);
+        unreachable!("cmpth: a loop for ever ended")
+    }
 
     /// Frame-only pool backing [`crate::resumable::stackless::thread::recurse`] — the same
     /// fixed-slot free-list mechanism [`Pool`](Self::Pool)/[`AsyncPool`](Self::AsyncPool)

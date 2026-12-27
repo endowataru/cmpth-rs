@@ -595,7 +595,37 @@ where
     S: StacklessSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
     F: Future<Output = ()> + Send + 'static,
 {
-    let result_layout = Layout::new::<StackResult<()>>();
+    build_unpooled::<S, (), F>(f, external_queue, false).0
+}
+
+/// Spawn a stackless task of the pool with external queue `queue`, from any
+/// thread, by pushing it there.  The pool must outlive the task.
+pub(crate) fn spawn_async_into<S, T, F>(f: F, queue: &S::ExternalQueue) -> JoinHandle<S, T>
+where
+    S: StacklessSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    use crate::resumable::common::external_queue::ExternalWakeQueue;
+    let (token, result_ptr) = build_unpooled::<S, T, F>(f, queue, true);
+    let desc = token.as_desc() as *const S::Desc as *mut S::Desc;
+    queue.push(token);
+    JoinHandle { desc, result_ptr, result_drop: drop_stack_result::<T>, _marker: PhantomData }
+}
+
+/// A task that is `f`, in an allocation of its own (no worker at hand to
+/// own a pool slot), and where its result goes.
+fn build_unpooled<S, T, F>(
+    f: F,
+    external_queue: *const S::ExternalQueue,
+    has_handle: bool,
+) -> (SuspendedTaskToken<S::Desc>, *mut StackResult<T>)
+where
+    S: StacklessSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let result_layout = Layout::new::<StackResult<T>>();
     let f_layout = Layout::new::<F>();
     let stack_size = result_layout.size()
         + result_layout.align()
@@ -603,16 +633,14 @@ where
         + f_layout.align()
         + 16;
 
-    // Allocated directly (not through S::AsyncPool): there's no current
-    // worker yet to own a pool slot, and this runs exactly once per
-    // `run_async` call anyway, so there's nothing to gain from pooling it.
+    // Allocated directly (not through S::AsyncPool), see above.
     // Still wrapped via `Node::wrap_fresh` (not a bare `Box::new`), and
     // marked a one-off (pool 0) unconditionally, so its eventual dealloc (through
     // the pool, like any other completed async task) can recover the node
     // via `Node::node_of` and always raw-frees it, rather than risking it
     // being pushed onto a free list sized for `S::ASYNC_POOL_SIZE`, which
     // this allocation doesn't necessarily match.
-    let payload = S::Desc::alloc(stack_size, false);
+    let payload = S::Desc::alloc(stack_size, has_handle);
     let desc = crate::resumable::common::pool::Node::wrap_fresh(0, 0, payload);
     // SAFETY: `desc` was just freshly allocated above and has never been
     // wrapped in a token before — trivially exclusive.
@@ -626,9 +654,9 @@ where
     let f_ptr = f_addr as *mut F;
 
     unsafe { f_ptr.write(f) };
-    token.set_poll_fn(Some(poll_spawned_task::<S, (), F>));
+    token.set_poll_fn(Some(poll_spawned_task::<S, T, F>));
 
-    token
+    (token, result_addr as *mut StackResult<T>)
 }
 
 // ---------------------------------------------------------------------------

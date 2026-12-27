@@ -182,6 +182,9 @@ where
 
     #[inline(always)]
     fn local(&self) -> Option<Self::Item> {
+        if self.wk.background {
+            return None;
+        }
         self.wk.core.deque.try_pop().map(Into::into)
     }
 
@@ -200,6 +203,9 @@ where
     #[inline(always)]
     fn external(&self) -> Option<Self::Item> {
         use crate::resumable::common::external_queue::ExternalQueue;
+        if self.wk.background {
+            return None;
+        }
         let sched = self.wk.shared();
         if !self.wk.duty_seat {
             if let Some(c) = ExternalQueue::try_pop(&sched.external_queue) {
