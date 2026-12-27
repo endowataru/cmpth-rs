@@ -225,6 +225,16 @@ pub trait PostConsumer: Send + 'static {
     /// [`PostFavor`](crate::traits::PostFavor)).
     type Favor: crate::traits::PostFavor;
 
+    /// How far the polls of an idle delegator that polls
+    /// ([`SlotPostDelegator`](crate::SlotPostDelegator)) back off, in
+    /// multiples of its [`latency`](PostOptions::latency); 1 for not at all.
+    /// A post to an idle delegator waits up to that long.
+    const IDLE_BACKOFF: u32 = 16;
+
+    /// How many times [`PostDelegator::with_lock`] tries for a consumer that
+    /// is busy before it yields its OS thread between tries.
+    const LOCK_SPINS: u32 = 64;
+
     /// Catch up with every post `upto` lists: producer `t.producer`'s posts
     /// up to `t.seq`.  Each producer appears at most once and its `seq`
     /// grows from call to call; whatever the producer did before such a

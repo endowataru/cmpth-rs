@@ -269,7 +269,9 @@ serve work that only polling can drive (61 commits since 0.4.0).
   thread's own slot; the server polls every slot) or `QueuePostDelegator`
   (the first post after a serve lists the slot and asks for a poll; an
   idle delegator never polls).  `PostDelegatorOf<S, C>` names the pick;
-  `PostOptions` sets its latency and place.
+  `PostOptions` sets its latency and place; `PostConsumer::IDLE_BACKOFF`
+  and `LOCK_SPINS` how far an idle one's polls back off and how long
+  `with_lock` spins.
 - `MallocFrame`, a `StackAlloc` from the global allocator without guard
   pages, for stackless frames.
 - `bench/`: `ctxbench` (context primitives) and a microbenchmark of one

@@ -152,7 +152,7 @@ struct Server<C> {
     batch: UnsafeCell<Vec<Ticket>>,
 }
 
-impl<C> Server<C> {
+impl<C: PostConsumer> Server<C> {
     fn new(consumer: C) -> Self {
         Server { busy: AtomicBool::new(false), consumer: UnsafeCell::new(consumer), batch: UnsafeCell::new(Vec::new()) }
     }
@@ -166,7 +166,7 @@ impl<C> Server<C> {
     fn lock(&self) {
         let mut spins = 0u32;
         while !self.try_lock() {
-            if spins < 64 {
+            if spins < C::LOCK_SPINS {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
@@ -212,10 +212,6 @@ pub struct SlotPostDelegator<C: PostConsumer> {
 unsafe impl<C: PostConsumer> Send for SlotPostDelegator<C> {}
 unsafe impl<C: PostConsumer> Sync for SlotPostDelegator<C> {}
 
-/// How far the polls of an idle [`SlotPostDelegator`] back off, in
-/// multiples of its latency.
-const SLOT_BACKOFF: u32 = 16;
-
 impl<C: PostConsumer> PostDelegator<C> for SlotPostDelegator<C> {
     fn start(consumer: C, opts: PostOptions) -> Pin<Box<Self>> {
         let d = Box::pin(SlotPostDelegator { producers: Producers::new(), server: Server::new(consumer), duty: OnceLock::new() });
@@ -225,7 +221,7 @@ impl<C: PostConsumer> PostDelegator<C> for SlotPostDelegator<C> {
             let p = &p;
             unsafe { (*p.0).serve_now() }
         };
-        let period = Some((opts.latency, opts.latency * SLOT_BACKOFF));
+        let period = Some((opts.latency, opts.latency * C::IDLE_BACKOFF));
         let duty = if opts.waits { PeriodicDuty::waiting(period, serve) } else { PeriodicDuty::new(period, serve) };
         let _ = d.duty.set(duty);
         d
@@ -427,21 +423,38 @@ mod tests {
         }
     }
 
+    /// Polls when idle as often as when busy, and never spins for the lock.
+    struct Eager<F>(Check<F>);
+
+    impl<F: crate::traits::PostFavor> PostConsumer for Eager<F> {
+        type Favor = F;
+        const IDLE_BACKOFF: u32 = 1;
+        const LOCK_SPINS: u32 = 0;
+        fn serve(&mut self, upto: &[Ticket]) {
+            self.0.serve(upto);
+        }
+    }
+
     struct Sys;
     impl PostingSystem for Sys {
         type PostConfig = DefaultPostConfig;
     }
 
     fn run<F: crate::traits::PostFavor>(serve_inline: bool) -> u64 {
+        run_as::<Check<F>>(serve_inline, |c| c)
+    }
+
+    fn run_as<C: PostConsumer>(serve_inline: bool, consumer: impl FnOnce(Check<C::Favor>) -> C) -> u64 {
         const N: usize = 4;
         const POSTS: u64 = 20_000;
         let data: Arc<Vec<AtomicU64>> = Arc::new((0..N).map(|_| AtomicU64::new(0)).collect());
         let served: Arc<Vec<AtomicU64>> = Arc::new((0..N).map(|_| AtomicU64::new(0)).collect());
         let serves = Arc::new(AtomicU64::new(0));
-        let c = Check::<F> { data: data.clone(), served: served.clone(), serves: serves.clone(), _f: Default::default() };
+        let c = Check::<C::Favor> { data: data.clone(), served: served.clone(), serves: serves.clone(), _f: Default::default() };
         let opts = PostOptions { latency: Duration::from_micros(50), waits: false };
-        let d: Pin<Box<PostDelegatorOf<Sys, Check<F>>>> = PostDelegator::start(c, opts);
+        let d: Pin<Box<PostDelegatorOf<Sys, C>>> = PostDelegator::start(consumer(c), opts);
         let d = &*d;
+        d.with_lock(|_| ());
         std::thread::scope(|sc| {
             for _ in 0..N {
                 let data = data.clone();
@@ -488,6 +501,12 @@ mod tests {
     #[test]
     fn queue_serves_every_post_inline() {
         run::<FavorServing>(true);
+    }
+
+    #[test]
+    fn a_consumer_sets_its_numbers() {
+        assert!(run_as::<Eager<FavorPosting>>(false, Eager) > 0);
+        assert!(run_as::<Eager<FavorServing>>(true, Eager) > 0);
     }
 
     #[test]
