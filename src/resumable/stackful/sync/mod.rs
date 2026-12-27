@@ -10,6 +10,6 @@ pub use barrier::{Barrier, BarrierCore, BarrierState};
 pub use combining_delegator::{CombiningConfig, CombiningDelegator, DefaultCombining};
 pub use delegator::{DelegatorNode, SyncQueue};
 pub use mcs_delegator::McsDelegator;
-pub use mcs_mutex::{DefaultMcsMutexConfig, McsMutex, McsMutexConfig, McsMutexGuard, McsCondvar};
+pub use mcs_mutex::{McsMutex, McsMutexGuard, McsCondvar};
 pub use mutex::{Condvar, Mutex, MutexCore, MutexGuard, MutexState};
 pub use ring_delegator::RingBufDelegator;

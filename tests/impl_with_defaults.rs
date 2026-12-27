@@ -29,6 +29,7 @@ cmpth::impl_with_defaults! {
         type Idle = cmpth::SearchIdle;
         const STACK_SIZE: usize = 128 * 1024;
         const DEFERRED_YIELD_INTERVAL: Duration = Duration::ZERO;
+        const HANDOFF_YIELD_INTERVAL: u32 = 1;
     }
 }
 
@@ -79,6 +80,11 @@ fn defaults_and_overrides() {
         <UltDualSystem<Dual> as cmpth::WorkerSystem>::DEFERRED_YIELD_INTERVAL,
         <Dual as UltDualConfig>::DEFERRED_YIELD_INTERVAL,
     );
+    assert_eq!(<Stackful as cmpth::SuspendableSystem>::HANDOFF_YIELD_INTERVAL, 1);
+    assert_eq!(
+        <UltDualSystem<Dual> as cmpth::SuspendableSystem>::HANDOFF_YIELD_INTERVAL,
+        <Dual as UltDualConfig>::HANDOFF_YIELD_INTERVAL,
+    );
 
     same::<<Dual as UltDualConfig>::Base, cmpth::DefaultDualTaskSystem>();
     same::<<Dual as UltDualConfig>::RunQueue, HybridRunQueue<SuspendedTaskToken<DualTaskDesc<UltDualSystem<Dual>>>>>();
@@ -123,4 +129,19 @@ fn systems_run() {
     type Sc = cmpth::ScopedSystem<Scoped>;
     let r = Sc::builder().workers(2).run(|| Sc::parallel_call(|| 4, || 5));
     assert_eq!(r, (4, 5));
+}
+
+/// An unlock that yields on every try, as `Stackful` configures it.
+#[test]
+fn mcs_mutex_takes_its_number_from_the_system() {
+    use cmpth::traits::StackfulMutex;
+    Stackful::builder().workers(4).run(|| {
+        let m = std::sync::Arc::new(cmpth::McsMutex::<Stackful, u64>::new(0));
+        let handles: Vec<_> = (0..8).map(|_| {
+            let m = std::sync::Arc::clone(&m);
+            Stackful::spawn(move || for _ in 0..1000 { *m.lock() += 1; })
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        assert_eq!(*m.lock(), 8000);
+    });
 }
