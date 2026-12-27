@@ -124,6 +124,9 @@ pub trait UltDualConfig: WorkerTlsAnchor + Sized + Send + Sync + 'static {
     /// `yield_now`), how often it lets its base thread's other threads run.
     const DEFERRED_YIELD_INTERVAL: std::time::Duration = crate::resumable::common::worker_core::DEFERRED_YIELD_INTERVAL;
 
+    /// See [`SuspendableSystem::HANDOFF_YIELD_INTERVAL`].
+    const HANDOFF_YIELD_INTERVAL: u32 = crate::traits::system::suspend::HANDOFF_YIELD_INTERVAL;
+
     /// Fixed slot size for the `spawn_async` descriptor pool.
     const ASYNC_POOL_SIZE: usize = 512;
 }
@@ -219,6 +222,7 @@ impl<M: UltDualConfig> SuspendableSystem for UltDualSystem<M> {
     /// Dual, so that OS threads that are not workers can park on it too
     /// (a delegator or lock shared with them).
     type SuspendedThread = crate::DualResumable<Self>;
+    const HANDOFF_YIELD_INTERVAL: u32 = <M as UltDualConfig>::HANDOFF_YIELD_INTERVAL;
 }
 
 impl<M: UltDualConfig> DelegationSystem for UltDualSystem<M> {

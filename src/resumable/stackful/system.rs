@@ -389,6 +389,9 @@ pub trait UltConfig: WorkerTlsAnchor + Sized + Send + Sync + 'static {
     /// `yield_now`), how often it lets its base thread's other threads run.
     const DEFERRED_YIELD_INTERVAL: std::time::Duration = crate::resumable::common::worker_core::DEFERRED_YIELD_INTERVAL;
 
+    /// See [`SuspendableSystem::HANDOFF_YIELD_INTERVAL`].
+    const HANDOFF_YIELD_INTERVAL: u32 = crate::traits::system::suspend::HANDOFF_YIELD_INTERVAL;
+
     /// Current-worker lookup policy. `where Self: WorkerSystem` — the lowest
     /// rung that makes `CurrentLookup<Self>` well-formed (that trait's own
     /// declaration is `CurrentLookup<S: WorkerSystem>`); same
@@ -503,6 +506,7 @@ where
     <M as PoolSystem>::Desc: StackfulTaskDesc,
 {
     type SuspendedThread = crate::resumable::stackful::suspended::BasicStackfulOnlyResumable<Self>;
+    const HANDOFF_YIELD_INTERVAL: u32 = <M as UltConfig>::HANDOFF_YIELD_INTERVAL;
 }
 
 impl<M: UltConfig + StackfulSchedulerSystem> DelegationSystem for M

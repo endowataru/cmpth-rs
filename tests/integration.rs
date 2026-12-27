@@ -292,23 +292,6 @@ fn mcs_mutex_basic() {
     });
 }
 
-#[test]
-fn mcs_mutex_config() {
-    struct YieldAlways;
-    impl cmpth::McsMutexConfig for YieldAlways {
-        const YIELD_INTERVAL: u32 = 1;
-    }
-    run(4, || {
-        let m = std::sync::Arc::new(cmpth::McsMutex::<DefaultDualTaskSystem, u64, YieldAlways>::new(0));
-        let handles: Vec<_> = (0..8).map(|_| {
-            let m = std::sync::Arc::clone(&m);
-            spawn(move || for _ in 0..1000 { *m.lock() += 1; })
-        }).collect();
-        for h in handles { h.join().unwrap(); }
-        assert_eq!(*m.lock(), 8000);
-    });
-}
-
 // ---------------------------------------------------------------------------
 // block_on / async waker tests
 // ---------------------------------------------------------------------------

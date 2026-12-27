@@ -235,9 +235,9 @@ serve work that only polling can drive (61 commits since 0.4.0).
   `UltDualConfig::DEFERRED_YIELD_INTERVAL` (10 us: how often a worker with
   only deferred tasks yields its base thread),
   `ScopedConfig::WAIT_DUTY_INTERVAL` (64: how often a task waiting for a
-  stolen branch runs the duties), and `McsMutexConfig::YIELD_INTERVAL` (64:
-  how often an unlock that waits for the next owner yields), the config
-  being `McsMutex`'s last type parameter.
+  stolen branch runs the duties), and `HANDOFF_YIELD_INTERVAL` of
+  `UltConfig`, `UltDualConfig` and `SuspendableSystem` (64: how often a
+  `McsMutex` unlock that waits for the next owner yields).
 - Plain OS threads (not workers) can wait on `DualResumable`;
   `OsSuspendedThread` implements `StackfulResumable`, so the delegators
   also run on `OsSystem`.

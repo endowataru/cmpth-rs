@@ -17,7 +17,17 @@ use crate::traits::system::TaskSystem;
 pub trait SuspendableSystem: TaskSystem {
     /// Parked-continuation handle for this system.
     type SuspendedThread: Resumable<Self> + Send + Default;
+
+    /// A task that hands a lock over ([`McsMutex`](crate::McsMutex)'s
+    /// unlock) and waits for the next owner to finish joining the queue
+    /// spins, and yields to other tasks once every this many tries.  Not 0:
+    /// the next owner may need this worker to finish.
+    const HANDOFF_YIELD_INTERVAL: u32 = HANDOFF_YIELD_INTERVAL;
 }
+
+/// The default of [`SuspendableSystem::HANDOFF_YIELD_INTERVAL`] and of the
+/// config traits' items of that name.
+pub(crate) const HANDOFF_YIELD_INTERVAL: u32 = 64;
 
 /// What a stackful sync primitive needs of a system: a parked-thread
 /// handle a ULT can wait on, and a yield.  The crate's mutexes, condition
