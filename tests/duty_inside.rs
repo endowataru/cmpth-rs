@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cmpth::{duty_fn, AsyncWaitingDuty, DutyBase, DutyClock, DutyHandleLike, DutyHandleOf, DutyService, DutySystem, ParkDualTaskSystem};
+use cmpth::{duty_fn, Blocked, DutyClock, DutyHandleLike, DutyHandleOf, DutyService, DutySystem, ParkDualTaskSystem, Spec};
 
 type Sys = ParkDualTaskSystem;
 type D = <Sys as DutySystem>::Duties;
@@ -104,30 +104,6 @@ fn drop_self() {
 }
 
 #[test]
-fn drop_self_async() {
-    struct Once(Slot, Arc<AtomicBool>);
-    impl DutyBase for Once {
-        type Time = Instant;
-    }
-    impl AsyncWaitingDuty for Once {
-        fn run(self: Arc<Self>, _now: Instant) -> impl std::future::Future<Output = Option<Instant>> + Send + 'static {
-            async move {
-                Sys::sleep(Duration::from_millis(1)).await;
-                drop(take(&self.0));
-                self.1.store(true, Ordering::Release);
-                None
-            }
-        }
-    }
-    let ok = Arc::new(AtomicBool::new(false));
-    let slot: Slot = Slot::default();
-    let mut g = slot.lock().unwrap();
-    *g = Some(D::register_async_waiting(Some(now()), Once(slot.clone(), ok.clone())));
-    drop(g);
-    wait("drop_self_async", &ok);
-}
-
-#[test]
 fn panic_stops_only_its_duty() {
     let runs = Arc::new(AtomicU32::new(0));
     let r = runs.clone();
@@ -152,39 +128,26 @@ fn panic_stops_only_its_duty() {
     drop((bad, good));
 }
 
-/// Neither `run` nor `num_blocked` is called once the drop returned.
+/// No run starts or goes on once the drop returned.
 #[test]
-fn no_code_after_drop() {
-    use cmpth::{Duty, StackfulBuilder, StackfulInitSystem};
+fn no_run_after_drop() {
+    use cmpth::{StackfulBuilder, StackfulInitSystem};
     use cmpth::DefaultDualTaskSystem as Spin; // its idle workers never sleep
-    struct Watch(Arc<AtomicBool>, Arc<AtomicU32>);
-    impl Watch {
-        fn check(&self) {
-            if self.0.load(Ordering::SeqCst) {
-                self.1.fetch_add(1, Ordering::SeqCst);
+    fn watch(gone: Arc<AtomicBool>, late: Arc<AtomicU32>) -> DutyHandleOf<Sys> {
+        let spec = Spec { first: Some(now()), presumed: 0, blocked: Some(Arc::new(AtomicU32::new(1))) };
+        D::register(spec, duty_fn(move |_| {
+            if gone.load(Ordering::SeqCst) {
+                late.fetch_add(1, Ordering::SeqCst);
             }
-        }
-    }
-    impl DutyBase for Watch {
-        type Time = Instant;
-        const HAS_NUM_BLOCKED: bool = true;
-        fn num_blocked(&self) -> u32 {
-            self.check();
-            1
-        }
-    }
-    impl Duty for Watch {
-        fn run(&self, _now: Instant) -> Option<Instant> {
-            self.check();
             None
-        }
+        }))
     }
     let late = Arc::new(AtomicU32::new(0));
     let l = late.clone();
     Spin::builder().workers(3).run(move || {
         for _ in 0..3000 {
             let gone: Vec<_> = (0..2).map(|_| Arc::new(AtomicBool::new(false))).collect();
-            let ds: Vec<_> = gone.iter().map(|g| D::register(Some(now()), Watch(g.clone(), l.clone()))).collect();
+            let ds: Vec<_> = gone.iter().map(|g| watch(g.clone(), l.clone())).collect();
             for _ in 0..50 {
                 std::hint::spin_loop();
             }
@@ -194,36 +157,29 @@ fn no_code_after_drop() {
             }
         }
     });
-    assert_eq!(late.load(Ordering::SeqCst), 0, "a dropped duty's code ran");
+    assert_eq!(late.load(Ordering::SeqCst), 0, "a dropped duty ran");
 }
 
-/// A `num_blocked` that panics ends its duty, as a panicking run does.
+/// A `blocked` that panics ends its duty, as a panicking run does.
 #[test]
-fn panic_in_num_blocked() {
-    use cmpth::Duty;
-    struct Bad(Arc<AtomicU32>);
-    impl DutyBase for Bad {
-        type Time = Instant;
-        const HAS_NUM_BLOCKED: bool = true;
-        fn num_blocked(&self) -> u32 {
+fn panic_in_blocked() {
+    struct Bad(AtomicU32);
+    impl Blocked for Bad {
+        fn blocked(&self) -> u32 {
             self.0.fetch_add(1, Ordering::Release);
-            panic!("num_blocked panics (expected)");
+            panic!("blocked panics (expected)");
         }
     }
-    impl Duty for Bad {
-        fn run(&self, _now: Instant) -> Option<Instant> {
-            None
-        }
-    }
-    let calls = Arc::new(AtomicU32::new(0));
-    let bad = D::register(Some(now()), Bad(calls.clone()));
+    let calls = Arc::new(Bad(AtomicU32::new(0)));
+    let spec = Spec { first: Some(now()), presumed: 0, blocked: Some(calls.clone() as _) };
+    let bad = D::register(spec, duty_fn(|_| None));
     let ok = Arc::new(AtomicBool::new(false));
     let o = ok.clone();
     let good = D::register(Some(now()), duty_fn(move |_| {
         o.store(true, Ordering::Release);
         None
     }));
-    wait("panic_in_num_blocked", &ok);
-    assert!(calls.load(Ordering::Acquire) >= 1);
+    wait("panic_in_blocked", &ok);
+    assert!(calls.0.load(Ordering::Acquire) >= 1);
     drop((bad, good));
 }

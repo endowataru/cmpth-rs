@@ -1,10 +1,10 @@
 //! Machinery shared by all `resumable` flavors (stackful, stackless, dual)
 //! alike.
 
-pub(crate) mod background;
 pub mod deque;
 pub mod desc;
 pub mod dispatch;
+pub(crate) mod background;
 pub mod duty;
 pub mod external_queue;
 pub mod idle;

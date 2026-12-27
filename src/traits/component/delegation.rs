@@ -256,10 +256,6 @@ pub struct PostOptions {
     /// At most this long between a post and the serve covering it, while
     /// nobody calls `serve_now`.
     pub latency: std::time::Duration,
-    /// The consumer's `serve` may wait (see
-    /// [`DutyService::register_sync_waiting`](crate::traits::DutyService::register_sync_waiting)):
-    /// it then runs only on the duty service's own thread.
-    pub waits: bool,
 }
 
 /// A delegator for posts: [`post`](Self::post) asks the consumer to catch
@@ -274,6 +270,12 @@ pub trait PostDelegator<C: PostConsumer>: Send + Sync + 'static {
     /// Start accepting posts.  The delegator stays at the returned address
     /// until dropped.
     fn start(consumer: C, opts: PostOptions) -> Pin<Box<Self>>;
+
+    /// [`start`](Self::start) for a consumer whose `serve` may wait like a
+    /// task of `S`: the unprompted serves run in a background task of `S`.
+    fn start_waiting<S>(consumer: C, opts: PostOptions) -> Pin<Box<Self>>
+    where
+        S: crate::traits::StackfulBackgroundSystem + crate::traits::BlockOnSystem + crate::traits::DutySystem;
 
     /// Ask for a serve covering what this thread did so far.  Never blocks
     /// or suspends.  Not preemption-safe: a ULT switched out in the middle

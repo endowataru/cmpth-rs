@@ -149,7 +149,6 @@ impl<M: UltDualConfig> PoolSystem for UltDualSystem<M> {
     fn loop_for_ever(wk: &UltWorker<Self>, body: fn(&UltWorker<Self>)) -> ! {
         crate::resumable::stackful::loop_stack::loop_for_ever(wk, body)
     }
-
     type RecursionPool = crate::resumable::common::pool::ThresholdPool<crate::resumable::common::pool::BlockPool>;
 }
 

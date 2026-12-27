@@ -16,19 +16,20 @@
 //!   poll; a serve touches only listed slots, and nothing polls while
 //!   nothing is posted.
 //!
-//! Unprompted serves run as a [`PeriodicDuty`].
+//! Unprompted serves run as a [`PeriodicDuty`], or, if they may wait, in a
+//! background task.
 
 use std::cell::{RefCell, UnsafeCell};
 use std::pin::Pin;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_utils::CachePadded;
 
 use crate::resumable::common::duty::GlobalDuties;
-use crate::traits::{DutyLike, PeriodicDuty};
+use crate::traits::{paced, AlarmRingerLike, BackgroundLoop, BlockOnSystem, DutyClock, DutyLike, DutyService, DutySystem, DutyTimeOf, PeriodicDuty, StackfulBackgroundSystem};
 use crate::traits::{PostConfig, PostOptions, PostConsumer, PostDelegator, Ticket};
 
 // ---------------------------------------------------------------------------
@@ -197,6 +198,37 @@ unsafe impl<T> Send for SendPtr<T> {}
 unsafe impl<T> Sync for SendPtr<T> {}
 
 // ---------------------------------------------------------------------------
+// Unprompted serves
+// ---------------------------------------------------------------------------
+
+/// What serves while nobody calls `serve_now`; dropped, it serves no more.
+enum Unprompted {
+    Duty(PeriodicDuty<GlobalDuties>),
+    /// What rings the loop, and the loop.
+    Task { ring: Box<dyn Fn() + Send + Sync>, _held: Box<dyn Send + Sync> },
+}
+
+impl Unprompted {
+    /// In a background task that runs `body` (see [`BackgroundLoop::start`]).
+    fn task<S>(first: Option<DutyTimeOf<S>>, body: impl FnMut(DutyTimeOf<S>) -> Option<DutyTimeOf<S>> + Send + 'static) -> Self
+    where
+        S: StackfulBackgroundSystem + BlockOnSystem + DutySystem,
+    {
+        let l = BackgroundLoop::<S>::start(first, body);
+        let r = l.ringer();
+        Unprompted::Task { ring: Box::new(move || r.ring()), _held: Box::new(l) }
+    }
+
+    /// Ask for a serve within `latency`.
+    fn ask(&self, latency: Duration) {
+        match self {
+            Unprompted::Duty(d) => d.set_deadline(Some(Instant::now() + latency)),
+            Unprompted::Task { ring, .. } => ring(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SlotPostDelegator
 // ---------------------------------------------------------------------------
 
@@ -204,7 +236,7 @@ unsafe impl<T> Sync for SendPtr<T> {}
 pub struct SlotPostDelegator<C: PostConsumer> {
     producers: Producers,
     server: Server<C>,
-    duty: OnceLock<PeriodicDuty<GlobalDuties>>,
+    unprompted: OnceLock<Unprompted>,
 }
 
 // SAFETY: the consumer and the slots' server parts are touched only under
@@ -212,19 +244,34 @@ pub struct SlotPostDelegator<C: PostConsumer> {
 unsafe impl<C: PostConsumer> Send for SlotPostDelegator<C> {}
 unsafe impl<C: PostConsumer> Sync for SlotPostDelegator<C> {}
 
-impl<C: PostConsumer> PostDelegator<C> for SlotPostDelegator<C> {
-    fn start(consumer: C, opts: PostOptions) -> Pin<Box<Self>> {
-        let d = Box::pin(SlotPostDelegator { producers: Producers::new(), server: Server::new(consumer), duty: OnceLock::new() });
+type ServeFn = Box<dyn Fn() -> bool + Send + Sync>;
+
+impl<C: PostConsumer> SlotPostDelegator<C> {
+    fn start_with(consumer: C, opts: PostOptions, with: impl FnOnce((Duration, Duration), ServeFn) -> Unprompted) -> Pin<Box<Self>> {
+        let d = Box::pin(SlotPostDelegator { producers: Producers::new(), server: Server::new(consumer), unprompted: OnceLock::new() });
         let p = SendPtr(&*d as *const Self);
         // A post seen late still waits up to the backed-off period.
         let serve = move || {
             let p = &p;
             unsafe { (*p.0).serve_now() }
         };
-        let period = Some((opts.latency, opts.latency * C::IDLE_BACKOFF));
-        let duty = if opts.waits { PeriodicDuty::waiting(period, serve) } else { PeriodicDuty::new(period, serve) };
-        let _ = d.duty.set(duty);
+        let _ = d.unprompted.set(with((opts.latency, opts.latency * C::IDLE_BACKOFF), Box::new(serve)));
         d
+    }
+}
+
+impl<C: PostConsumer> PostDelegator<C> for SlotPostDelegator<C> {
+    fn start(consumer: C, opts: PostOptions) -> Pin<Box<Self>> {
+        Self::start_with(consumer, opts, |p, serve| Unprompted::Duty(PeriodicDuty::new(Some(p), serve)))
+    }
+
+    fn start_waiting<S>(consumer: C, opts: PostOptions) -> Pin<Box<Self>>
+    where
+        S: StackfulBackgroundSystem + BlockOnSystem + DutySystem,
+    {
+        Self::start_with(consumer, opts, |(min, max), serve| {
+            Unprompted::task::<S>(Some(<S::Duties as DutyService>::Clock::now() + min), paced::<S::Duties>(min, max, serve).0)
+        })
     }
 
     #[inline]
@@ -260,7 +307,7 @@ impl<C: PostConsumer> PostDelegator<C> for SlotPostDelegator<C> {
 impl<C: PostConsumer> Drop for SlotPostDelegator<C> {
     fn drop(&mut self) {
         // No poll runs once the duty is dropped.
-        drop(self.duty.take());
+        drop(self.unprompted.take());
     }
 }
 
@@ -276,7 +323,7 @@ pub struct QueuePostDelegator<C: PostConsumer> {
     pending: AtomicPtr<Slot>,
     server: Server<C>,
     latency: std::time::Duration,
-    duty: OnceLock<PeriodicDuty<GlobalDuties>>,
+    unprompted: OnceLock<Unprompted>,
 }
 
 // SAFETY: as for `SlotPostDelegator`.
@@ -284,23 +331,13 @@ unsafe impl<C: PostConsumer> Send for QueuePostDelegator<C> {}
 unsafe impl<C: PostConsumer> Sync for QueuePostDelegator<C> {}
 
 impl<C: PostConsumer> QueuePostDelegator<C> {
-    /// Ask for a poll within the latency.
-    #[cold]
-    fn ask(&self) {
-        if let Some(d) = self.duty.get() {
-            d.set_deadline(Some(Instant::now() + self.latency));
-        }
-    }
-}
-
-impl<C: PostConsumer> PostDelegator<C> for QueuePostDelegator<C> {
-    fn start(consumer: C, opts: PostOptions) -> Pin<Box<Self>> {
+    fn start_with(consumer: C, opts: PostOptions, with: impl FnOnce(ServeFn) -> Unprompted) -> Pin<Box<Self>> {
         let d = Box::pin(QueuePostDelegator {
             producers: Producers::new(),
             pending: AtomicPtr::new(null_mut()),
             server: Server::new(consumer),
             latency: opts.latency,
-            duty: OnceLock::new(),
+            unprompted: OnceLock::new(),
         });
         let p = SendPtr(&*d as *const Self);
         let serve = move || {
@@ -314,9 +351,40 @@ impl<C: PostConsumer> PostDelegator<C> for QueuePostDelegator<C> {
             }
             did
         };
-        let duty = if opts.waits { PeriodicDuty::waiting(None, serve) } else { PeriodicDuty::new(None, serve) };
-        let _ = d.duty.set(duty);
+        let _ = d.unprompted.set(with(Box::new(serve)));
         d
+    }
+
+    /// Ask for a poll within the latency.
+    #[cold]
+    fn ask(&self) {
+        if let Some(u) = self.unprompted.get() {
+            u.ask(self.latency);
+        }
+    }
+}
+
+impl<C: PostConsumer> PostDelegator<C> for QueuePostDelegator<C> {
+    fn start(consumer: C, opts: PostOptions) -> Pin<Box<Self>> {
+        Self::start_with(consumer, opts, |serve| Unprompted::Duty(PeriodicDuty::new(None, serve)))
+    }
+
+    fn start_waiting<S>(consumer: C, opts: PostOptions) -> Pin<Box<Self>>
+    where
+        S: StackfulBackgroundSystem + BlockOnSystem + DutySystem,
+    {
+        Self::start_with(consumer, opts, |serve| {
+            // Rung by the first post since a serve: serve a latency later.
+            let mut rung = false;
+            Unprompted::task::<S>(None, move |now| {
+                rung = !rung;
+                if rung {
+                    return Some(now + opts.latency);
+                }
+                serve();
+                None
+            })
+        })
     }
 
     #[inline]
@@ -375,7 +443,7 @@ impl<C: PostConsumer> PostDelegator<C> for QueuePostDelegator<C> {
 
 impl<C: PostConsumer> Drop for QueuePostDelegator<C> {
     fn drop(&mut self) {
-        drop(self.duty.take());
+        drop(self.unprompted.take());
     }
 }
 
@@ -395,9 +463,8 @@ impl PostConfig for DefaultPostConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::{FavorPosting, FavorServing, PostDelegatorOf, PostingSystem};
     use std::sync::Arc;
-    use std::time::Duration;
+    use crate::traits::{FavorPosting, FavorServing, PostDelegatorOf, PostingSystem};
 
     /// Records, per producer, the highest count served; checks that the
     /// data each producer wrote before posting is visible at the serve.
@@ -451,7 +518,7 @@ mod tests {
         let served: Arc<Vec<AtomicU64>> = Arc::new((0..N).map(|_| AtomicU64::new(0)).collect());
         let serves = Arc::new(AtomicU64::new(0));
         let c = Check::<C::Favor> { data: data.clone(), served: served.clone(), serves: serves.clone(), _f: Default::default() };
-        let opts = PostOptions { latency: Duration::from_micros(50), waits: false };
+        let opts = PostOptions { latency: Duration::from_micros(50) };
         let d: Pin<Box<PostDelegatorOf<Sys, C>>> = PostDelegator::start(consumer(c), opts);
         let d = &*d;
         d.with_lock(|_| ());
@@ -501,6 +568,42 @@ mod tests {
     #[test]
     fn queue_serves_every_post_inline() {
         run::<FavorServing>(true);
+    }
+
+    /// Every post is served, each serve waiting; none after the drop.
+    fn waiting<F: crate::traits::PostFavor>() {
+        type S = crate::ParkDualTaskSystem;
+        struct Slow<F>(Arc<AtomicU64>, std::marker::PhantomData<fn() -> F>);
+        impl<F: crate::traits::PostFavor> PostConsumer for Slow<F> {
+            type Favor = F;
+            fn serve(&mut self, upto: &[Ticket]) {
+                S::block_on(S::sleep(Duration::from_micros(50)));
+                self.0.store(upto[0].seq, Ordering::Release);
+            }
+        }
+        let served = Arc::new(AtomicU64::new(0));
+        let opts = PostOptions { latency: Duration::from_micros(50) };
+        let d: Pin<Box<PostDelegatorOf<Sys, Slow<F>>>> =
+            PostDelegator::start_waiting::<S>(Slow(served.clone(), Default::default()), opts);
+        for _ in 0..200 {
+            let t = d.post();
+            let until = Instant::now() + Duration::from_secs(10);
+            while served.load(Ordering::Acquire) < t.seq {
+                assert!(Instant::now() < until, "post never served");
+                std::thread::yield_now();
+            }
+        }
+        d.post();
+        drop(d);
+        let n = served.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(served.load(Ordering::Acquire), n);
+    }
+
+    #[test]
+    fn waiting_serves() {
+        waiting::<FavorPosting>();
+        waiting::<FavorServing>();
     }
 
     #[test]
