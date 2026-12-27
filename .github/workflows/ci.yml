@@ -1,6 +1,8 @@
 name: CI
+# A pull request runs once, not again for the push to its branch.
 on:
   push:
+    branches: [main]
   pull_request:
 
 env:
