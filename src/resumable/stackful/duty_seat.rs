@@ -179,3 +179,36 @@ where
         wk.yield_now();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use crate::resumable::common::worker::{UltWorker, WorkerOps};
+    use crate::traits::system::stackful::{StackfulBuilder, StackfulInitSystem};
+    use crate::DefaultDualTaskSystem;
+
+    type S = DefaultDualTaskSystem;
+
+    /// An idle worker takes a duty task from its loop: nothing else can,
+    /// as this pool has no keeper and its other worker never suspends.
+    #[test]
+    fn idle_worker_takes_duty_tasks() {
+        S::builder().workers(2).run(|| {
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran2 = Arc::clone(&ran);
+            let queue = &UltWorker::<S>::current().unwrap().shared().duty.queue as *const _;
+            crate::resumable::stackful::thread::spawn_detached_into::<S, _>(
+                move || ran2.store(true, Ordering::Release),
+                queue,
+            );
+            let start = Instant::now();
+            while !ran.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(20), "no idle worker took the duty task");
+                std::thread::yield_now();
+            }
+        });
+    }
+}

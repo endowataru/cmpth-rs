@@ -4,9 +4,10 @@
 //! [`common::worker`](crate::resumable::common::worker) for the base traits
 //! and [`UltWorker<S>`](crate::resumable::common::worker::UltWorker) itself.
 
+use std::ptr;
 use std::task::{RawWaker, Waker};
 
-use crate::resumable::common::worker::{AsyncTaskPool, DescWorkerOps, LocalQueue};
+use crate::resumable::common::worker::{AsyncTaskPool, DescWorkerOps, LocalQueue, WorkerOps};
 use crate::resumable::common::system::{PoolSystem, ReclaimableDesc, RunnableItem, WorkerSystem};
 use crate::resumable::stackless::system::StacklessSchedulerSystem;
 use crate::resumable::common::desc::{RunningTaskToken, SuspendedTaskToken};
@@ -36,11 +37,16 @@ use crate::resumable::stackless::desc::{TaskPollFn, TaskPollResult};
 /// `SuspendedTaskToken` (consumed with `into_raw()`, or implicitly via
 /// `try_pop()`'s own single-consumer guarantee plus the token's `Drop`
 /// being a no-op) before passing the raw pointer in.
+///
+/// Returns whether the stack suspended meanwhile: the caller may be on
+/// another worker, and if its stack was the scheduler loop's, the loop goes
+/// on elsewhere.
 pub(crate) fn run_async_poll<S>(
     wk: &S::Worker,
     mut desc: *mut S::Desc,
     mut poll_fn: TaskPollFn<S::Desc>,
-) where
+) -> bool
+where
     S: StacklessSchedulerSystem,
     S::Worker: DescWorkerOps<S>,
 {
@@ -51,7 +57,8 @@ pub(crate) fn run_async_poll<S>(
     // otherwise `polling_async` briefly claims we're still driving a
     // descriptor that has already left synchronous driving, which
     // `JoinHandle::poll`'s fast path could observe as a false positive.
-    let prev_polling = wk.polling_async();
+    let (mut wk, mut prev_polling) = (wk, wk.polling_async());
+    let mut moved = false;
 
     loop {
         // One relay point per iteration (`desc` is reassigned on symmetric
@@ -69,9 +76,20 @@ pub(crate) fn run_async_poll<S>(
         // below via any `.await` on a child) can recognize its ambient
         // waker as this task's own instead of boxing a fresh one.
         wk.set_polling_async(desc);
+        let moves = if S::POLLS_MAY_SUSPEND { wk.polls_moved() } else { 0 };
 
         let mut cx = std::task::Context::from_waker(&waker);
         let result = unsafe { poll_fn(desc, &mut cx) };
+
+        if S::POLLS_MAY_SUSPEND && wk.polls_moved() != moves {
+            // The stack suspended: a ULT's now, whose worker is polling
+            // nothing.
+            moved = true;
+            wk = current::<S>();
+            prev_polling = ptr::null_mut();
+        }
+        // Before the task can be published: another worker may take it then.
+        wk.set_polling_async(prev_polling);
 
         // waker is dropped here; drop_async_private is a no-op for PRIVATE mode.
         drop(waker);
@@ -86,8 +104,7 @@ pub(crate) fn run_async_poll<S>(
 
         match result {
             TaskPollResult::Ready => {
-                wk.set_polling_async(prev_polling);
-                return;
+                return moved;
             }
             TaskPollResult::Pending => {
                 // Park, unless a wake raced in during poll() -- then
@@ -98,7 +115,6 @@ pub(crate) fn run_async_poll<S>(
                 // it before that happens, not a couple of statements
                 // later.
                 let parked = desc_ref.park_after_poll();
-                wk.set_polling_async(prev_polling);
                 if !parked {
                     // SAFETY: `park_after_poll` returning `false` means no
                     // wake raced in — this call is still the sole owner of
@@ -107,16 +123,18 @@ pub(crate) fn run_async_poll<S>(
                     // control back to us without handing `desc` to anyone
                     // else).
                     let token = unsafe { SuspendedTaskToken::from_raw(desc) };
-                    if yield_requested {
+                    if yield_requested || moved {
                         // Fair yield: behind whatever this worker already
                         // had queued, not ahead of it -- see
-                        // `StacklessTaskSystem::yield_now`.
+                        // `StacklessTaskSystem::yield_now`.  A poll that
+                        // suspended has lost the note of a yield, so any
+                        // wake during it counts as one.
                         wk.defer(token.into());
                     } else {
                         wk.push(token.into());
                     }
                 }
-                return;
+                return moved;
             }
             TaskPollResult::ReadyAndContinue(next) => {
                 // SAFETY: per `TaskPollResult::ReadyAndContinue`'s own
@@ -131,6 +149,12 @@ pub(crate) fn run_async_poll<S>(
             }
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn current<S: WorkerSystem>() -> &'static S::Worker {
+    S::Worker::current().expect("cmpth: worker vanished")
 }
 
 /// Every popped continuation is a `spawn_async` task, so always poll — no

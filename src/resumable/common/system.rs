@@ -56,6 +56,10 @@ pub trait PoolSystem: Sized + Send + Sync + 'static {
     /// allocation (see [`DescPool::alloc`]).
     const ASYNC_POOL_SIZE: usize;
 
+    /// Whether a `spawn_async` task's poll may suspend the stack it runs on:
+    /// true if the system also has stackful operations (dual).
+    const POLLS_MAY_SUSPEND: bool = false;
+
     /// Frame-only pool backing [`crate::resumable::stackless::thread::recurse`] — the same
     /// fixed-slot free-list mechanism [`Pool`](Self::Pool)/[`AsyncPool`](Self::AsyncPool)
     /// use ([`crate::resumable::common::pool::DynamicPool`]'s doc comment has the full

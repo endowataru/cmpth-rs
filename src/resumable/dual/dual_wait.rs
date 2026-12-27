@@ -1,13 +1,13 @@
 //! [`DualResumable`] — the dual (ULT-or-async) wait-slot from
 //! `docs/sync-async-unification.md`.
 
-use crate::resumable::stackful::worker::StackfulWorker;
+use crate::resumable::stackful::worker::{StackfulLocalQueue, StackfulWorker};
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
 
 use crate::traits::{Resumable, StackfulResumable, StacklessResumable};
-use crate::resumable::common::desc::{SuspendedTaskToken, TaskDescCore};
+use crate::resumable::common::desc::SuspendedTaskToken;
 use crate::interchange::{AtomicTaggedSlot, TaggedPtr};
 use crate::resumable::stackful::desc::StackfulTaskDesc;
 use crate::resumable::stackless::desc::AsyncTaskDesc;
@@ -81,26 +81,6 @@ impl<S: StackfulSchedulerSystem> Default for DualResumable<S> where S::Desc: Sta
     }
 }
 
-/// Panics if the caller is not currently running as a real, dedicated ULT
-/// stack — i.e. if called (incorrectly) from inside `run_async_poll`, which
-/// runs as a plain call on the worker's own shared dispatch-loop stack and
-/// therefore never has a `cur_task` other than the worker's `root_desc`.
-/// See `docs/sync-async-unification.md` for why this replaces an explicit
-/// capability-token parameter: `cur_task` already carries exactly this
-/// information, correctly maintained by the context-switch shims.
-fn assert_on_real_ult<S: StackfulSchedulerSystem>(wk: &S::Worker)
-where
-    S::Desc: StackfulTaskDesc,
-    S::Worker: DescWorkerOps<S>,
-{
-    let is_root = wk.cur_task_ref().is_root();
-    assert!(
-        !is_root,
-        "cmpth: StackfulResumable operation called outside a real ULT \
-         (e.g. from inside spawn_async's poll — use StacklessResumable instead)"
-    );
-}
-
 impl<S: StackfulSchedulerSystem> DualResumable<S> where S::Desc: StackfulTaskDesc + AsyncTaskDesc {
     /// Wake whatever `v` (already taken via `state.take(..)`) represents:
     /// push a real ULT continuation to the local deque, or wake a boxed
@@ -167,7 +147,7 @@ where
 {
     fn wait_with<F: FnOnce()>(&self, f: F) {
         let Some(wk) = S::Worker::current() else { return self.os_wait_with(f) };
-        assert_on_real_ult::<S>(wk);
+        wk.own_stack();
         let slot = &self.state as *const AtomicTaggedSlot<2>;
         wk.suspend_to_sched(move |_wk, prev| {
             // Release: publishes the context saved just before this
@@ -181,7 +161,7 @@ where
 
     fn wait_with_cond<F: FnOnce() -> bool>(&self, f: F) {
         let Some(wk) = S::Worker::current() else { return self.os_wait_with_cond(f) };
-        assert_on_real_ult::<S>(wk);
+        wk.own_stack();
         let slot = &self.state as *const AtomicTaggedSlot<2>;
         wk.cond_suspend_to_sched(move |_wk, prev| {
             // SAFETY: `slot` outlives this callback.
@@ -201,7 +181,10 @@ where
 
     fn enter(&self) {
         let Some(wk) = S::Worker::current() else { return Self::wake_raw(self.state.take(Ordering::AcqRel)) };
-        assert_on_real_ult::<S>(wk);
+        if !wk.polling_async().is_null() {
+            // Inside a poll a jump would first need a stack of its own.
+            return Self::wake_raw(self.state.take(Ordering::AcqRel));
+        }
         match self.state.take(Ordering::AcqRel) {
             Some((0, raw)) => {
                 // SAFETY: `tag != ASYNC_TAG` means a `SuspendedTaskToken`
@@ -226,7 +209,7 @@ where
             // then wake `next`.
             return self.os_wait_with(|| Self::wake_raw(next.state.take(Ordering::AcqRel)));
         };
-        assert_on_real_ult::<S>(wk);
+        wk.own_stack();
         match next.state.take(Ordering::AcqRel) {
             Some((0, raw)) => {
                 // SAFETY: same provenance as `enter` above.

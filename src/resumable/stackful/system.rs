@@ -116,6 +116,17 @@ pub trait StackfulWorkerSystem: WorkerSystem
     {
         crate::resumable::stackful::worker::next_or_root_stackful(wk)
     }
+
+    /// The current task is about to suspend, or to be published as a parent
+    /// to steal.  Dual systems see to a poll in progress on its stack
+    /// ([`loop_stack`](crate::resumable::stackful::loop_stack)); others have
+    /// none.
+    #[doc(hidden)]
+    fn own_stack(_wk: &UltWorker<Self>)
+    where
+        Self: PoolSystem,
+    {
+    }
 }
 
 /// The fold point: a [`SchedulerSystem`] (dispatch) that is also a

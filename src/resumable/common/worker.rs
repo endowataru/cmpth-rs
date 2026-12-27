@@ -15,12 +15,14 @@
 use std::alloc::Layout;
 use std::cell::Cell;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::resumable::common::deque::Steal;
 use crate::resumable::common::worker_core::WorkerCore;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::common::scheduler::{recursion_pool_threshold, Scheduler};
 use crate::resumable::common::system::{PoolSystem, WorkerSystem};
+use crate::resumable::stackful::loop_stack::LoopPlan;
 use crate::resumable::common::desc::{RunningTaskToken, SuspendedTaskToken, TaskDescAlloc};
 
 // ---------------------------------------------------------------------------
@@ -240,9 +242,14 @@ pub trait DescWorkerOps<S: WorkerSystem + PoolSystem>: WorkerOps<S> + TaskPool<S
     fn polling_async(&self) -> *mut S::Desc;
 
     /// Set the [`polling_async`](Self::polling_async) marker.
-    /// `#[doc(hidden)]` for the same reason.
     #[doc(hidden)]
     fn set_polling_async(&self, desc: *mut S::Desc);
+
+    /// How many stacks have left this worker with a poll in progress: a poll
+    /// during which it changed is on a stack that suspended, and maybe on
+    /// another worker now.
+    #[doc(hidden)]
+    fn polls_moved(&self) -> u32;
 
     /// Take (read and reset to `false`) the yield-requested marker. See
     /// [`UltWorker`]'s `yield_requested` field for the full invariant.
@@ -278,22 +285,6 @@ pub struct UltWorker<S: WorkerSystem + PoolSystem> {
     root_desc: S::Desc,
     pub(crate) root_cont: Cell<Option<SuspendedTaskToken<S::Desc>>>,
     shared: Cell<*const Scheduler<S>>,
-    /// The descriptor currently being driven by `run_async_poll` on this
-    /// worker, or null. Distinct from `cur_task` (which tracks real
-    /// context-switch state and is meaningless for async polling): this is
-    /// how `JoinHandle::poll` recognizes "the ambient waker is verifiably
-    /// this task's own" without inspecting the waker itself, avoiding a
-    /// `Box<Waker>` allocation on the common `spawn_async`/`.await` path.
-    /// A bare pointer, not `RunningTaskToken`-wrapped: unlike `cur_task`, this
-    /// field is a marker read by a *different* call chain
-    /// (`JoinHandle::poll`) than the one that owns the descriptor
-    /// (`run_async_poll`'s own `desc` local) — it never itself grants
-    /// exclusive rights, so move discipline doesn't apply to it. The
-    /// aliasing risk here (a stale marker outliving the moment the
-    /// descriptor becomes reachable by another worker) is closed instead by
-    /// `run_async_poll` clearing it *before* publishing the descriptor to
-    /// the deque, not after — see that function.
-    pub(crate) polling_async: Cell<*mut S::Desc>,
     /// Set by [`StacklessTaskSystem::yield_now`](crate::traits::stackless::StacklessTaskSystem::yield_now)'s
     /// first poll when it observes `polling_async` non-null (i.e. it is
     /// running as the task `run_async_poll` is synchronously driving right
@@ -307,6 +298,19 @@ pub struct UltWorker<S: WorkerSystem + PoolSystem> {
     /// (`resumable/stackless/worker.rs`) and `yield_now`'s blanket impl
     /// (`resumable/stackless/system.rs`).
     pub(crate) yield_requested: Cell<bool>,
+    /// The task `run_async_poll` is driving right now on the current stack,
+    /// or null.  Distinct from `cur_task`, which tracks context switches.
+    /// This is how `JoinHandle::poll` knows that the ambient waker is that
+    /// task's own, and saves the common `.await` of a child a boxed waker.
+    /// Reset before the task is published to a queue, where another worker
+    /// may take it.
+    pub(crate) polling_async: Cell<*mut S::Desc>,
+    /// See [`DescWorkerOps::polls_moved`].  Written by this worker only, but
+    /// read by a poll that left it.
+    pub(crate) polls_moved: AtomicU32,
+    /// The task on whose stack the scheduler loop runs, if it can leave it.
+    pub(crate) loop_task: Cell<*mut S::Desc>,
+    pub(crate) loop_plan: Cell<Option<LoopPlan<S>>>,
     /// The pool's keeper seat: a worker that runs only duty tasks (from
     /// the pool's duty queue and its own run queue), never steals, and
     /// sends every task it wakes to a queue.
@@ -329,8 +333,11 @@ impl<S: WorkerSystem + PoolSystem> UltWorker<S> {
             root_desc: S::Desc::new_root(),
             root_cont: Cell::new(None),
             shared: Cell::new(ptr::null()),
-            polling_async: Cell::new(ptr::null_mut()),
             yield_requested: Cell::new(false),
+            polling_async: Cell::new(ptr::null_mut()),
+            polls_moved: AtomicU32::new(0),
+            loop_task: Cell::new(ptr::null_mut()),
+            loop_plan: Cell::new(None),
             duty_seat: false,
         }
     }
@@ -624,6 +631,10 @@ impl<S: WorkerSystem<Worker = UltWorker<S>> + PoolSystem> DescWorkerOps<S> for U
 
     fn set_polling_async(&self, desc: *mut S::Desc) {
         self.polling_async.set(desc);
+    }
+
+    fn polls_moved(&self) -> u32 {
+        self.polls_moved.load(Ordering::Relaxed)
     }
 
     fn take_yield_requested(&self) -> bool {

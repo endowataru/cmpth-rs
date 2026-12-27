@@ -7,7 +7,7 @@
 //! [`stackful::worker`](crate::resumable::stackful::worker) for the shared
 //! machinery this builds on.
 
-use crate::resumable::common::worker::{AsyncTaskPool, DescWorkerOps, TaskPool, UltWorker};
+use crate::resumable::common::worker::{AsyncTaskPool, DescWorkerOps, TaskPool, UltWorker, WorkerOps};
 use crate::resumable::common::system::{PoolSystem, ReclaimableDesc, RunnableItem, WorkerSystem};
 use crate::resumable::stackful::system::StackfulWorkerSystem;
 use crate::resumable::stackful::worker::{ContextSwitcher, StackfulLocalQueue};
@@ -61,13 +61,33 @@ where
             let poll_fn = self.poll_fn()
                 .expect("cmpth: descriptor committed to poll_fn dispatch but poll_fn unset");
             let _ = self.into_raw(); // consumed; no context switch
-            crate::resumable::stackless::worker::run_async_poll::<S>(wk, desc, poll_fn);
+            // (Items run on the scheduler loop's stack.)
+            if crate::resumable::stackless::worker::run_async_poll::<S>(wk, desc, poll_fn) {
+                end_left_loop::<S>();
+            }
         } else {
             // Sync ULT: context switch as usual.
             let wk2 = wk.suspend_to_cont(self, |wk, prev| wk.set_root_cont(prev));
             debug_assert!(std::ptr::eq(wk2 as *const S::Worker, wk as *const S::Worker));
         }
     }
+}
+
+/// The poll suspended, and the worker's loop goes on without this stack: a
+/// task of its own now, which ends here.
+#[cold]
+#[inline(never)]
+fn end_left_loop<S>() -> !
+where
+    S: StackfulWorkerSystem + WorkerSystem + PoolSystem<Desc = DualTaskDesc<S>>,
+    S::SuspendedToken: From<SuspendedTaskToken<DualTaskDesc<S>>>,
+    S::Worker: ContextSwitcher<S> + StackfulLocalQueue<S> + DescWorkerOps<S>,
+{
+    let wk = S::Worker::current().expect("cmpth: worker vanished");
+    let task = wk.cur_task();
+    let next = wk.next_or_root();
+    // SAFETY: nobody else knows the task, and it runs no more.
+    wk.exit_to_cont(next, move |wk| unsafe { wk.free_task(task) })
 }
 
 /// `next_or_root` body for dual systems: a stackless task has no saved

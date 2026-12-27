@@ -49,7 +49,7 @@ use crate::resumable::common::system::PoolSystem;
 use crate::resumable::common::waker::{self, WakeOutcome, desc_from_erased, drop_shared, push_continuation};
 use crate::resumable::stackful::system::StackfulSchedulerSystem;
 use crate::resumable::common::worker::{DescWorkerOps, WorkerOps};
-use crate::resumable::stackful::worker::StackfulWorker;
+use crate::resumable::stackful::worker::{StackfulLocalQueue, StackfulWorker};
 
 // ---------------------------------------------------------------------------
 // Vtable singletons (one per concrete SpawnableStackfulTaskSystem type S)
@@ -114,6 +114,8 @@ where
     fn new() -> Self where <S as PoolSystem>::Desc: StackfulTaskDesc + WakerTaskDesc {
         match S::Worker::current() {
             Some(wk) => {
+                // `wait` parks the task named here.
+                wk.own_stack();
                 let desc = wk.cur_task();
                 wk.cur_task_ref().mark_polling();
                 let raw = RawWaker::new(desc as *const (), private_vtable::<S>());
@@ -273,7 +275,8 @@ where
 {
     fn new() -> Self {
         match S::Worker::current() {
-            Some(_wk) => {
+            Some(wk) => {
+                wk.own_stack();
                 let slot = Arc::new(ResumablePollerSlot::<S> {
                     state: AtomicUsize::new(waker::POLLING),
                     cont: Cell::new(std::ptr::null_mut()),

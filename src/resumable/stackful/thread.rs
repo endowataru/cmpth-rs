@@ -16,7 +16,7 @@ use crate::resumable::common::desc::{HasExternalQueue, SuspendedTaskToken, TaskD
 use crate::resumable::stackful::desc::{HasCtx, StackfulTaskDesc};
 use crate::resumable::common::waker::{of_other_pool, push_continuation};
 use crate::resumable::common::worker::{DescWorkerOps, LocalQueue, TaskPool, WorkerOps};
-use crate::resumable::stackful::worker::{ContextSwitcher, StackfulWorker};
+use crate::resumable::stackful::worker::{ContextSwitcher, StackfulLocalQueue, StackfulWorker};
 
 // ---------------------------------------------------------------------------
 // spawn (child-first fork)
@@ -49,24 +49,43 @@ fn branch_layout<F, T>(stack_top: usize) -> (*mut F, *mut StackResult<T>) {
     (f_addr as *mut F, result_addr as *mut StackResult<T>)
 }
 
+/// A pooled task to run on its own stack, whose wakes from outside the pool
+/// go to `queue`.
+#[inline(always)]
+pub(crate) fn alloc_stack_task<S>(wk: &S::Worker, has_handle: bool, queue: *const S::ExternalQueue) -> SuspendedTaskToken<S::Desc>
+where
+    S: StackfulSchedulerSystem,
+    S::Worker: TaskPool<S>,
+    <S as PoolSystem>::Desc: StackfulTaskDesc,
+{
+    let mut token = wk.alloc_task(has_handle);
+    token.commit_as_ctx();
+    token.set_external_queue(queue);
+    token
+}
+
 /// Spawn a ULT.  Child-first: the child starts immediately on this worker and
 /// the parent's continuation is pushed to the deque for stealing.
 ///
 /// The closure `F` and the result slot `StackResult<T>` are placed directly on
 /// the child's stack, avoiding two heap allocations that the old Box-erasure
 /// approach required.
+// Not a call of its own: the switch back to the parent would return through
+// it with a return address the CPU no longer predicts (~7 ns a spawn).
+#[inline(always)]
 pub fn spawn<S, T, F>(f: F) -> JoinHandle<S, T>
 where
     S: StackfulSchedulerSystem,
-    S::Worker: ContextSwitcher<S> + DescWorkerOps<S>,
+    S::Worker: ContextSwitcher<S> + StackfulLocalQueue<S> + DescWorkerOps<S>,
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
     <S as PoolSystem>::Desc: StackfulTaskDesc,
 {
     let wk = <S::Worker as WorkerOps<S>>::current().expect("cmpth: spawn called outside a worker");
-    let mut token = wk.alloc_task(true);
-    token.commit_as_ctx();
-    token.set_external_queue(wk.external_queue() as *const _);
+    if wk.polls_here() {
+        return spawn_in_poll(f);
+    }
+    let token = alloc_stack_task::<S>(wk, true, wk.external_queue());
     let stack_top = token.as_desc().stack_top() as usize;
     let desc = token.into_raw();
 
@@ -93,6 +112,24 @@ where
     unsafe { wk.suspend_to_new(exec_top, desc, child) };
 
     JoinHandle { desc, result_ptr, result_drop: drop_stack_result::<T>, _marker: PhantomData }
+}
+
+/// [`spawn`] from inside an async task's poll, whose stack is published as
+/// the parent's: it must not be the scheduler loop's.  Out of line, whole:
+/// a call in the middle of `spawn` costs every `spawn` 20 %.
+#[cold]
+#[inline(never)]
+fn spawn_in_poll<S, T, F>(f: F) -> JoinHandle<S, T>
+where
+    S: StackfulSchedulerSystem,
+    S::Worker: ContextSwitcher<S> + StackfulLocalQueue<S> + DescWorkerOps<S>,
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    <S as PoolSystem>::Desc: StackfulTaskDesc,
+{
+    let wk = <S::Worker as WorkerOps<S>>::current().expect("cmpth: spawn called outside a worker");
+    wk.own_stack();
+    spawn(f)
 }
 
 // ---------------------------------------------------------------------------
@@ -127,9 +164,7 @@ where
 {
     let wk = <S::Worker as WorkerOps<S>>::current().expect("cmpth: parallel_call called outside a worker");
 
-    let mut token = wk.alloc_task(true);
-    token.commit_as_ctx();
-    token.set_external_queue(wk.external_queue() as *const _);
+    let mut token = alloc_stack_task::<S>(wk, true, wk.external_queue());
     let stack_top = token.as_desc().stack_top() as usize;
 
     let (f_ptr, result_ptr) = branch_layout::<Fb, Rb>(stack_top);
@@ -202,9 +237,7 @@ where
 {
     use crate::resumable::common::external_queue::ExternalWakeQueue;
     let wk = <S::Worker as WorkerOps<S>>::current().expect("cmpth: spawn_detached_into called outside a worker");
-    let mut token = wk.alloc_task(true);
-    token.commit_as_ctx();
-    token.set_external_queue(queue);
+    let mut token = alloc_stack_task::<S>(wk, true, queue);
     let stack_top = token.as_desc().stack_top() as usize;
     let (f_ptr, result_ptr) = branch_layout::<F, ()>(stack_top);
     let exec_top = align_down(f_ptr as usize, 16) as *mut u8;

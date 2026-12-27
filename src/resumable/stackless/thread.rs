@@ -45,7 +45,7 @@ where
         // `Box<Waker>` allocation. A hand-rolled `Future` that manually
         // swaps in a foreign `Context` inside that span would violate this —
         // not something any code in this crate does.
-        let current_wk = S::Worker::current();
+        let mut current_wk = S::Worker::current();
 
         // Reclaim fast path: if `desc` is still sitting untouched on our
         // own local deque (nobody has started or stolen it), pop it back
@@ -58,7 +58,9 @@ where
         // if `desc` goes Pending instead (it has its own un-reclaimable
         // child), registration proceeds exactly as before.
         if let Some(wk) = current_wk {
-            try_reclaim_and_run::<S>(wk, desc);
+            if try_reclaim_and_run::<S>(wk, desc) {
+                current_wk = S::Worker::current();
+            }
         }
 
         let registered = match current_wk {
@@ -106,7 +108,9 @@ where
 /// `run_async_poll` instead of leaving it for some worker to pick up
 /// later. Anything else popped (a different task, or `desc` itself but
 /// stackful) goes right back — not something this fast path can help with.
-fn try_reclaim_and_run<S>(wk: &S::Worker, desc: *mut S::Desc)
+///
+/// Whether the caller may be on another worker now.
+fn try_reclaim_and_run<S>(wk: &S::Worker, desc: *mut S::Desc) -> bool
 where
     S: StacklessSchedulerSystem,
     S::Worker: DescWorkerOps<S>,
@@ -118,7 +122,7 @@ where
                 if popped.is_poll_fn_dispatch() {
                     let poll_fn = popped.poll_fn()
                         .expect("cmpth: descriptor committed to poll_fn dispatch but poll_fn unset");
-                    crate::resumable::stackless::worker::run_async_poll::<S>(wk, desc, poll_fn);
+                    return crate::resumable::stackless::worker::run_async_poll::<S>(wk, desc, poll_fn);
                 } else {
                     wk.push(popped.into());
                 }
@@ -128,6 +132,7 @@ where
         }
         None => {}
     }
+    false
 }
 
 // ---------------------------------------------------------------------------

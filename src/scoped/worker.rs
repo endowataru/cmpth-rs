@@ -15,6 +15,7 @@ use crate::os::OsSystem;
 use crate::resumable::common::deque::HybridRunQueue;
 use crate::resumable::common::lookup::CurrentLookup;
 use crate::resumable::common::system::{RunnableItem, WorkerSystem};
+use crate::resumable::common::worker::LocalQueue;
 use crate::resumable::common::worker_core::{idle_loop, try_run_one, PoolCore, WorkerCore};
 use crate::traits::common::TlsSlot;
 use crate::traits::component::tls::TlsAnchor;
@@ -111,7 +112,9 @@ impl<M: ScopedConfig> ScopedRegistry<M> {
                 OsSystem::spawn(move || {
                     let wk = &registry.workers[idx];
                     set_current(wk as *const ScopedWorker<M>);
+                    wk.hooks_slot().start(&registry.pool.hooks, idx, registry.workers.len());
                     idle_loop::<ScopedSystem<M>, _>(wk, &registry.pool, || None);
+                    wk.hooks_slot().stop(&registry.pool.hooks);
                     // Nested calls always leave the deque as they found it,
                     // so this only catches a straggler pushed just before
                     // shutdown was observed.

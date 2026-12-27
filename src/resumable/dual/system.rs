@@ -143,6 +143,7 @@ impl<M: UltDualConfig> PoolSystem for UltDualSystem<M> {
     type Pool = crate::resumable::common::pool::ReturnPool<DualTaskDesc<Self>, M::Alloc>;
     type AsyncPool = crate::resumable::common::pool::ReturnPool<DualTaskDesc<Self>, crate::resumable::common::stack::MallocFrame>;
     const ASYNC_POOL_SIZE: usize = <M as UltDualConfig>::ASYNC_POOL_SIZE;
+    const POLLS_MAY_SUSPEND: bool = true;
     type RecursionPool = crate::resumable::common::pool::ThresholdPool<crate::resumable::common::pool::BlockPool>;
 }
 
@@ -182,6 +183,10 @@ impl<M: UltDualConfig> crate::resumable::stackful::system::StackfulWorkerSystem 
         SuspendedTaskToken<<Self as PoolSystem>::Desc>: From<<Self as WorkerSystem>::SuspendedToken>,
     {
         crate::resumable::dual::worker::next_or_root_dual(wk)
+    }
+
+    fn own_stack(wk: &UltWorker<Self>) {
+        crate::resumable::stackful::loop_stack::own_stack(wk);
     }
 }
 
