@@ -143,7 +143,13 @@ impl<M: UltDualConfig> PoolSystem for UltDualSystem<M> {
     type Pool = crate::resumable::common::pool::ReturnPool<DualTaskDesc<Self>, M::Alloc>;
     type AsyncPool = crate::resumable::common::pool::ReturnPool<DualTaskDesc<Self>, crate::resumable::common::stack::MallocFrame>;
     const ASYNC_POOL_SIZE: usize = <M as UltDualConfig>::ASYNC_POOL_SIZE;
+    const TASK_STACK_SIZE: usize = <M as UltDualConfig>::STACK_SIZE;
     const POLLS_MAY_SUSPEND: bool = true;
+
+    fn loop_for_ever(wk: &UltWorker<Self>, body: fn(&UltWorker<Self>)) -> ! {
+        crate::resumable::stackful::loop_stack::loop_for_ever(wk, body)
+    }
+
     type RecursionPool = crate::resumable::common::pool::ThresholdPool<crate::resumable::common::pool::BlockPool>;
 }
 

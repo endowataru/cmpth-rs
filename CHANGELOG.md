@@ -122,6 +122,12 @@ without a deprecation cycle (see README "Status").
       `PeriodicDuty<S::Duties>`.
     - `DutyRegistry::duty` / `on_demand`, replaced by
       `DutyRegistry::register`.
+- **Background tasks**: `StackfulBackgroundSystem::background` and
+  `StacklessBackgroundSystem::background` spawn, from any thread, a task
+  that proceeds whatever the program's tasks do, and without a pool.  It
+  is an ordinary task otherwise: it waits, takes locks and is joined.
+  Systems whose base is `OsSystem` have it; one thread runs the
+  background tasks of a system.
 - **In a dual system, an async task's poll may use stackful operations**
   (`spawn`, `join`, `yield_now`, `parallel_call`, `block_on`, blocking
   locks).  The poll is suspended and resumed like a ULT, on any worker,

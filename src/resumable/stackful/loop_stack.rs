@@ -31,9 +31,11 @@ use crate::resumable::stackful::thread::alloc_stack_task;
 use crate::resumable::stackful::worker::{ContextSwitcher, StackfulLocalQueue};
 use crate::traits::stackful::{ContextPolicy, Transfer};
 
-/// How the loop of a worker ends, on whichever stack that is.
+/// How the loop of a worker goes on and ends.
 pub(crate) struct LoopPlan<S: WorkerSystem + PoolSystem> {
-    /// What the worker's thread goes on with.
+    /// Until the pool finishes (the background pool's: never).
+    pub(crate) body: fn(&UltWorker<S>),
+    /// Afterwards: what the worker's thread goes on with.
     #[allow(clippy::type_complexity)]
     pub(crate) end: Box<dyn FnOnce(&UltWorker<S>) -> SuspendedTaskToken<S::Desc>>,
 }
@@ -111,7 +113,9 @@ where
     S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
     S::Desc: StackfulTaskDesc,
 {
-    worker_idle_loop(wk);
+    // Run by one loop at a time, on the worker's thread.
+    let body = unsafe { &*wk.loop_plan.as_ptr() }.as_ref().expect("cmpth: a loop without a plan").body;
+    body(wk);
     let dest = (wk.loop_plan.take().expect("cmpth: a loop ended twice").end)(wk);
     let task = wk.loop_task.replace(ptr::null_mut());
     // SAFETY: nothing runs on the loop's stack once `dest` does.
@@ -155,6 +159,23 @@ where
     desc
 }
 
+/// [`PoolSystem::loop_for_ever`] on a stack the loop can leave.
+pub(crate) fn loop_for_ever<S>(wk: &UltWorker<S>, body: fn(&UltWorker<S>)) -> !
+where
+    S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
+    S::Desc: StackfulTaskDesc,
+{
+    let thread = Box::new(thread_desc::<S>(wk.shared()));
+    // SAFETY: just made; this never returns.
+    wk.set_cur_task(unsafe { RunningTaskToken::from_raw(&*thread as *const S::Desc as *mut S::Desc) });
+    let end = Box::new(|_: &UltWorker<S>| -> SuspendedTaskToken<S::Desc> { unreachable!("cmpth: a loop for ever ended") });
+    // The thread's own stack is never needed again.
+    start_loop(wk, LoopPlan { body, end }, |_, prev| {
+        let _ = prev.into_raw();
+    });
+    unreachable!("cmpth: a loop for ever ended")
+}
+
 /// [`worker_idle_loop`] on a stack it can leave, for
 /// [`worker_loop`](crate::resumable::common::scheduler::worker_loop).
 pub(crate) fn loop_on_task<S>(wk: &UltWorker<S>)
@@ -175,7 +196,7 @@ where
         unsafe { &*me_ptr }.take().expect("cmpth: the worker's thread is not suspended")
     });
     // SAFETY: as above.
-    start_loop(wk, LoopPlan { end }, move |_, prev| unsafe { &*me_ptr }.set(Some(prev)));
+    start_loop(wk, LoopPlan { body: worker_idle_loop::<S>, end }, move |_, prev| unsafe { &*me_ptr }.set(Some(prev)));
     let _ = wk.take_cur_task();
     // SAFETY: the loop that had it has ended.
     wk.set_cur_task(unsafe { RunningTaskToken::from_raw(wk.root_desc() as *const S::Desc as *mut S::Desc) });

@@ -268,7 +268,7 @@ where
     wk0.hooks_slot().start(&shared.pool.hooks, 0, num_workers);
     // The caller becomes an ordinary, stealable task: the moment `init`'s
     // caller becomes a schedulable ULT.
-    start_loop(wk0, LoopPlan { end }, |wk, prev| wk.push(prev.into()));
+    start_loop(wk0, LoopPlan { body: worker_idle_loop::<S>, end }, |wk, prev| wk.push(prev.into()));
 
     // Resumed here once something — typically the very scheduler loop just
     // forked above, but any worker's `next_or_root` may get there first —

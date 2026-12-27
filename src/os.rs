@@ -80,6 +80,17 @@ impl SpawnableStackfulTaskSystem for OsSystem {
     }
 }
 
+/// Every task has an OS thread, so every task proceeds.
+impl crate::traits::StackfulBackgroundSystem for OsSystem {
+    fn background<T, F>(f: F) -> std::thread::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        std::thread::spawn(f)
+    }
+}
+
 impl BlockOnSystem for OsSystem {
     type Poller = OsPoller;
 }

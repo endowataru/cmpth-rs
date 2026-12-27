@@ -315,6 +315,9 @@ pub struct UltWorker<S: WorkerSystem + PoolSystem> {
     /// the pool's duty queue and its own run queue), never steals, and
     /// sends every task it wakes to a queue.
     pub(crate) duty_seat: bool,
+    /// The background pool's worker (`common::background`): it goes back to
+    /// its loop at every switch.
+    pub(crate) background: bool,
 }
 
 // `Cell` fields are only accessed by the owning base thread; `deque` is
@@ -339,7 +342,13 @@ impl<S: WorkerSystem + PoolSystem> UltWorker<S> {
             loop_task: Cell::new(ptr::null_mut()),
             loop_plan: Cell::new(None),
             duty_seat: false,
+            background: false,
         }
+    }
+
+    /// The background pool's worker (see `background`).
+    pub(crate) fn new_background() -> Self {
+        UltWorker { background: true, ..UltWorker::new(0) }
     }
 
     /// The pool's keeper seat (see `duty_seat`).
@@ -431,6 +440,10 @@ impl<S: WorkerSystem + PoolSystem> UltWorker<S> {
         // this worker belongs to (same contract as `shared` above).
         let sched = unsafe { &*sched };
         self.core.bind(&sched.pool);
+        // (The background pool's queue wakes its worker its own way.)
+        if self.background {
+            return;
+        }
         crate::resumable::common::external_queue::ExternalWakeQueue::<S::Desc>::set_wake_hook(&sched.external_queue, sched.pool.wake_hook());
         crate::resumable::common::external_queue::ExternalWakeQueue::<S::Desc>::set_wake_hook(&sched.duty.queue, duty_wake_hook::<S>(sched));
     }

@@ -224,10 +224,30 @@ where
     }
 }
 
-/// Start `f` as a detached task whose wakes go to `queue`, by pushing it
-/// there unstarted (no context switch: `S::Ctx::make_context` prepares
-/// its context, as for a `parallel_call` branch).  Whoever pops it from
-/// `queue` starts it.
+/// Spawn a ULT of the pool with external queue `queue`, from any thread.
+/// The pool must outlive the task.
+pub(crate) fn spawn_into<S, T, F>(f: F, queue: &S::ExternalQueue) -> JoinHandle<S, T>
+where
+    S: StackfulSchedulerSystem,
+    S::Worker: ContextSwitcher<S> + DescWorkerOps<S>,
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    <S as PoolSystem>::Desc: StackfulTaskDesc,
+{
+    use crate::resumable::common::desc::TaskDescAlloc;
+    use crate::resumable::common::stack::StackAlloc;
+    // Not from a pool's free list (pool 0): there is no worker of it here.
+    let payload = S::Desc::alloc_with(S::StackAlloc::alloc_stack(S::STACK_SIZE).into(), true);
+    let desc = crate::resumable::common::pool::Node::wrap_fresh(0, 0, payload);
+    // SAFETY: fresh, never in a token before.
+    let mut token = unsafe { SuspendedTaskToken::from_raw(desc) };
+    token.commit_as_ctx();
+    token.set_external_queue(queue);
+    push_unstarted(token, f, queue)
+}
+
+/// Start `f` as a detached task whose wakes go to `queue`, the external
+/// queue of the current worker's pool or its duty queue.
 pub(crate) fn spawn_detached_into<S, F>(f: F, queue: *const S::ExternalQueue)
 where
     S: StackfulSchedulerSystem,
@@ -235,23 +255,33 @@ where
     F: FnOnce() + Send + 'static,
     <S as PoolSystem>::Desc: StackfulTaskDesc,
 {
-    use crate::resumable::common::external_queue::ExternalWakeQueue;
     let wk = <S::Worker as WorkerOps<S>>::current().expect("cmpth: spawn_detached_into called outside a worker");
-    let mut token = alloc_stack_task::<S>(wk, true, queue);
+    let token = alloc_stack_task::<S>(wk, true, queue);
+    // SAFETY: a queue of the pool `wk` works for, alive as long as the pool.
+    drop(push_unstarted::<S, (), F>(token, f, unsafe { &*queue }));
+}
+
+/// Make `token` a task that runs `f`, and push it to `queue` unstarted (no
+/// context switch: `S::Ctx::make_context` prepares its context, as for a
+/// `parallel_call` branch).  Whoever pops it starts it.
+fn push_unstarted<S, T, F>(mut token: SuspendedTaskToken<S::Desc>, f: F, queue: &S::ExternalQueue) -> JoinHandle<S, T>
+where
+    S: StackfulSchedulerSystem,
+    S::Worker: ContextSwitcher<S> + DescWorkerOps<S>,
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    <S as PoolSystem>::Desc: StackfulTaskDesc,
+{
+    use crate::resumable::common::external_queue::ExternalWakeQueue;
     let stack_top = token.as_desc().stack_top() as usize;
-    let (f_ptr, result_ptr) = branch_layout::<F, ()>(stack_top);
+    let (f_ptr, result_ptr) = branch_layout::<F, T>(stack_top);
     let exec_top = align_down(f_ptr as usize, 16) as *mut u8;
     unsafe { f_ptr.write(f) };
-    let ctx = unsafe { S::Ctx::make_context(exec_top, branch_entry::<S, F, ()>, std::ptr::null_mut()) };
+    let ctx = unsafe { S::Ctx::make_context(exec_top, branch_entry::<S, F, T>, std::ptr::null_mut()) };
     token.set_ctx(ctx.0);
     let desc = token.desc();
-    // The handle first, so that dropping it after the push detaches (or,
-    // if the task already ended elsewhere, reclaims it).
-    let handle = JoinHandle::<S, ()> { desc, result_ptr, result_drop: drop_stack_result::<()>, _marker: PhantomData };
-    // SAFETY: `queue` is the external queue of the pool `wk` works for,
-    // alive as long as the pool.
-    unsafe { &*queue }.push(token);
-    drop(handle);
+    queue.push(token);
+    JoinHandle { desc, result_ptr, result_drop: drop_stack_result::<T>, _marker: PhantomData }
 }
 
 /// [`EntryFn`](crate::traits::stackful::EntryFn) for a `parallel_call`
