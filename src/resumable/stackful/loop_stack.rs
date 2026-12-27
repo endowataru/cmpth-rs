@@ -134,8 +134,8 @@ where
     debug_assert!(old.is_none());
     let top = new_loop_stack(wk);
     let root = wk.root_desc() as *const S::Desc as *mut S::Desc;
-    // SAFETY: the worker's root descriptor, never in a token before: a
-    // worker starts one loop.
+    // SAFETY: the worker's root descriptor, in no token: a worker runs one
+    // loop at a time.
     unsafe {
         wk.suspend_to_new(top, root, move |wk, prev| {
             publish(wk, prev);
@@ -183,6 +183,16 @@ where
     S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
     S::Desc: StackfulTaskDesc,
 {
+    run_on_task(wk, worker_idle_loop);
+}
+
+/// Run the loop `body` on a stack it can leave until it ends, for a thread
+/// whose current task is the worker's root descriptor.
+fn run_on_task<S>(wk: &UltWorker<S>, body: fn(&UltWorker<S>))
+where
+    S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
+    S::Desc: StackfulTaskDesc,
+{
     // The root descriptor is the loop's: this thread waits as another.
     let _ = wk.take_cur_task();
     let thread = Box::new(thread_desc::<S>(wk.shared()));
@@ -196,8 +206,22 @@ where
         unsafe { &*me_ptr }.take().expect("cmpth: the worker's thread is not suspended")
     });
     // SAFETY: as above.
-    start_loop(wk, LoopPlan { body: worker_idle_loop::<S>, end }, move |_, prev| unsafe { &*me_ptr }.set(Some(prev)));
+    start_loop(wk, LoopPlan { body, end }, move |_, prev| unsafe { &*me_ptr }.set(Some(prev)));
     let _ = wk.take_cur_task();
     // SAFETY: the loop that had it has ended.
     wk.set_cur_task(unsafe { RunningTaskToken::from_raw(wk.root_desc() as *const S::Desc as *mut S::Desc) });
+}
+
+/// [`PoolSystem::loop_as_guest`] on a stack the loop can leave: a poll that
+/// suspends must take neither the calling thread's stack nor the one the
+/// worker's own loop sleeps on.
+pub(crate) fn loop_as_guest<S>(wk: &UltWorker<S>, body: fn(&UltWorker<S>))
+where
+    S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
+    S::Desc: StackfulTaskDesc,
+{
+    let own = (wk.loop_task.replace(ptr::null_mut()), wk.loop_plan.take());
+    run_on_task(wk, body);
+    wk.loop_task.set(own.0);
+    wk.loop_plan.set(own.1);
 }

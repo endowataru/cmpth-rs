@@ -14,8 +14,10 @@
 //!    makes room for it by interrupting a task lets that task go on
 //!    whatever the background task waits for (the interrupted one may hold
 //!    a lock of `malloc` or a transport);
-//! 4. gives way to other background tasks only when it waits or yields, so
-//!    a long computation yields now and then.
+//! 4. gives way only when it waits or yields, so a long computation yields
+//!    now and then, and it waits through the system, never by blocking its
+//!    OS thread: an idle worker of the program may be running it, and would
+//!    be held up as well.
 //!
 //! How is the system's business: a pool of its own
 //! (`resumable::common::background`), an OS thread, or preemption.

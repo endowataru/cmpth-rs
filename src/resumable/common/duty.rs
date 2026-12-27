@@ -73,6 +73,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use crossbeam_utils::CachePadded;
+
 use crate::resumable::common::idle::futex;
 pub(crate) use crate::traits::component::duty::ns;
 use crate::traits::component::duty::NEVER;
@@ -388,7 +390,8 @@ pub struct DutyOptions {
     /// worker before the backup runner runs it (so that every duty runs).
     pub idle_cap: Duration,
     /// How long background tasks run before their thread looks at the
-    /// duties again: of the order of a wake-up.
+    /// duties again, or an idle worker at the program's tasks: of the order
+    /// of a wake-up.
     pub background_turn: Duration,
     /// A duty's cost is the average of its runs, the latest with a weight
     /// of one over this (at least 1).  The first run counts as the average.
@@ -397,7 +400,7 @@ pub struct DutyOptions {
 
 impl DutyOptions {
     /// 100 us of searching, keeper at normal QoS, keeper cost 20 us, cap
-    /// 1 ms.
+    /// 1 ms, background turns of 20 us.
     pub const DEFAULT: DutyOptions = DutyOptions {
         wait_spin: Duration::from_micros(100),
         background_keeper: false,
@@ -409,7 +412,7 @@ impl DutyOptions {
 
     /// [`DEFAULT`](Self::DEFAULT), overridden by `CMPTH_WAIT_SPIN_US`,
     /// `CMPTH_DUTY_QOS=background`, `CMPTH_DUTY_KEEPER_COST_US`,
-    /// and `CMPTH_DUTY_CAP_US`.
+    /// `CMPTH_DUTY_CAP_US` and `CMPTH_BACKGROUND_TURN_US`.
     pub fn from_env() -> DutyOptions {
         let mut c = DutyOptions::DEFAULT;
         let us = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_micros);
@@ -421,6 +424,9 @@ impl DutyOptions {
         }
         if let Some(d) = us("CMPTH_DUTY_CAP_US") {
             c.idle_cap = d;
+        }
+        if let Some(d) = us("CMPTH_BACKGROUND_TURN_US") {
+            c.background_turn = d;
         }
         if std::env::var("CMPTH_DUTY_QOS").as_deref() == Ok("background") {
             c.background_keeper = true;
@@ -456,6 +462,12 @@ pub struct DutyRegistry {
     runner: AtomicPtr<Sleeper>,
     /// The runner is a background pool's worker (for good).
     pool_runs: AtomicBool,
+    /// The background pools whose tasks idle workers run too, a list.
+    roles: AtomicPtr<Role>,
+    /// Idle workers that look for their tasks again and again.  On a cache
+    /// line of its own: they write it whenever they start and stop, and
+    /// read the rest all the time.
+    watchers: CachePadded<AtomicUsize>,
     /// Number of registered duties.
     active: AtomicUsize,
     /// Number of registered duties that report who is blocked on them.
@@ -480,6 +492,8 @@ impl DutyRegistry {
             reg: Mutex::new(Vec::new()),
             runner: AtomicPtr::new(std::ptr::null_mut()),
             pool_runs: AtomicBool::new(false),
+            roles: AtomicPtr::new(std::ptr::null_mut()),
+            watchers: CachePadded::new(AtomicUsize::new(0)),
             active: AtomicUsize::new(0),
             pulls: AtomicUsize::new(0),
             half_due: AtomicU64::new(0),
@@ -526,7 +540,7 @@ impl DutyRegistry {
             self.pulls.fetch_add(1, Ordering::Relaxed);
         }
         if self.runner.load(Ordering::Relaxed).is_null() {
-            let s: &'static Sleeper = Box::leak(Box::default());
+            let s: &'static Sleeper = Box::leak(Box::<CachePadded<Sleeper>>::default());
             self.runner.store(s as *const Sleeper as *mut Sleeper, Ordering::Release);
             std::thread::Builder::new().name("cmpth-duty".into()).spawn(move || self.plain_runner(s)).unwrap();
         }
@@ -753,7 +767,108 @@ impl Sleeper {
     }
 }
 
+/// The part of a background pool's worker, which one thread plays at a
+/// time: the pool's own, or an idle worker of the program for a turn.
+pub(crate) struct Role {
+    taken: AtomicBool,
+    /// Tasks may be waiting that no one is about to run.
+    waiting: AtomicBool,
+    /// One turn, with the role held, which it gives back.
+    turn: fn(),
+    /// Whose idle workers may play it.
+    home: Option<&'static DutyRegistry>,
+    next: AtomicPtr<Role>,
+    own: &'static Sleeper,
+}
+
+impl Role {
+    /// Held at first, by the pool's thread.
+    pub(crate) fn new(own: &'static Sleeper, home: Option<&'static DutyRegistry>, turn: fn()) -> Role {
+        Role { taken: AtomicBool::new(true), waiting: AtomicBool::new(false), turn, home, next: AtomicPtr::new(std::ptr::null_mut()), own }
+    }
+
+    /// A task was queued.
+    pub(crate) fn task_queued(&self) {
+        self.waiting.store(true, Ordering::SeqCst);
+        self.offer();
+    }
+
+    /// There may be waiting tasks: wake the pool's thread, unless an idle
+    /// worker is watching, which takes them or wakes it when it stops.
+    fn offer(&self) {
+        if self.home.is_none_or(|r| r.watchers.load(Ordering::SeqCst) == 0) {
+            self.own.wake_by(0);
+        }
+    }
+
+    /// Whoever takes it looks for all tasks queued so far.  One who fails
+    /// may rely on the holder: it looks again in [`give_back`](Self::give_back).
+    pub(crate) fn take(&self) -> bool {
+        if self.taken.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.waiting.store(false, Ordering::SeqCst);
+        true
+    }
+
+    pub(crate) fn give_back(&self, more: bool) {
+        if more {
+            self.waiting.store(true, Ordering::SeqCst);
+        }
+        self.taken.store(false, Ordering::SeqCst);
+        if self.waiting.load(Ordering::SeqCst) {
+            self.offer();
+        }
+    }
+
+    #[inline]
+    fn help(&self) {
+        if self.waiting.load(Ordering::Relaxed) && !self.taken.load(Ordering::Relaxed) && self.take() {
+            (self.turn)();
+        }
+    }
+}
+
 impl DutyRegistry {
+    #[inline]
+    fn each_role(&self, f: impl Fn(&Role)) {
+        let mut p = self.roles.load(Ordering::Acquire);
+        // SAFETY: roles live forever, and `next` is set before they are listed.
+        while let Some(r) = unsafe { p.as_ref() } {
+            f(r);
+            p = r.next.load(Ordering::Relaxed);
+        }
+    }
+
+    /// Let idle workers play `r`, before any task is queued for it.
+    pub(crate) fn add_role(&self, r: &'static Role) {
+        let _g = self.reg.lock().unwrap();
+        r.next.store(self.roles.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.roles.store(r as *const Role as *mut Role, Ordering::Release);
+    }
+
+    /// An idle worker starts looking for background tasks at every
+    /// [`run_idle`](Self::run_idle).  False, and nothing is counted, while
+    /// there is no background pool.
+    #[inline]
+    pub(crate) fn watch(&self) -> bool {
+        if self.roles.load(Ordering::Relaxed).is_null() {
+            return false;
+        }
+        self.watchers.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// It stops, after a [`watch`](Self::watch) that returned true.
+    pub(crate) fn unwatch(&self) {
+        self.watchers.fetch_sub(1, Ordering::SeqCst);
+        self.each_role(|r| {
+            if r.waiting.load(Ordering::SeqCst) {
+                r.offer();
+            }
+        });
+    }
+
     /// Before looking at the duties to work out `half_due`: a lowering this
     /// overwrites is one whose cause (a request) the caller then sees; a
     /// later one stays.
@@ -828,6 +943,7 @@ impl DutyRegistry {
         if self.active.load(Ordering::Relaxed) != 0 {
             self.idle_slow();
         }
+        self.each_role(Role::help);
     }
 
     #[cold]

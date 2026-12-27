@@ -78,6 +78,17 @@ pub trait PoolSystem: Sized + Send + Sync + 'static {
         unreachable!("cmpth: a loop for ever ended")
     }
 
+    /// Run `body`, a scheduler loop that returns, on the calling thread for
+    /// `wk`, whose own loop is asleep on the stack
+    /// [`loop_for_ever`](Self::loop_for_ever) gave it.
+    #[doc(hidden)]
+    fn loop_as_guest(wk: &UltWorker<Self>, body: fn(&UltWorker<Self>))
+    where
+        Self: WorkerSystem<Worker = UltWorker<Self>>,
+    {
+        body(wk);
+    }
+
     /// Frame-only pool backing [`crate::resumable::stackless::thread::recurse`] — the same
     /// fixed-slot free-list mechanism [`Pool`](Self::Pool)/[`AsyncPool`](Self::AsyncPool)
     /// use ([`crate::resumable::common::pool::DynamicPool`]'s doc comment has the full
