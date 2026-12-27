@@ -384,3 +384,68 @@ fn a_poll_that_waits() {
     until("all three end", || entered.load(SeqCst) == 33);
     assert_eq!(*StackfulMutex::lock(&*m), 33);
 }
+
+/// Runs `f` while a pool's 3 workers have nothing to do, then ends the pool.
+fn beside_idle_workers<S: StackfulInitSystem + BlockOnSystem + DutySystem>(f: impl FnOnce() + Send + 'static) {
+    let done = Arc::new(AtomicBool::new(false));
+    let d = done.clone();
+    let t = std::thread::spawn(move || {
+        f();
+        d.store(true, SeqCst)
+    });
+    S::builder().workers(3).run(move || {
+        while !done.load(SeqCst) {
+            S::block_on(S::sleep(US(200)))
+        }
+    });
+    t.join().unwrap();
+}
+
+/// Idle workers run background tasks as well, and what those tasks do
+/// (suspend, yield, spawn, wait in a poll) stays among background tasks.
+#[test]
+fn idle_workers_help() {
+    type S = DefaultDualTaskSystem;
+    let (own, others) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (o, h) = (own.clone(), others.clone());
+    beside_idle_workers::<S>(move || {
+        let t = Instant::now();
+        while h.load(SeqCst) == 0 || t.elapsed() < Duration::from_millis(50) {
+            if t.elapsed() > Duration::from_secs(20) {
+                eprintln!("STUCK: no idle worker ran a background task");
+                std::process::exit(101)
+            }
+            let left = Arc::new(AtomicU32::new(8));
+            for _ in 0..8 {
+                let (o, h, left) = (o.clone(), h.clone(), left.clone());
+                drop(<S as StackfulBackgroundSystem>::background(move || {
+                    for _ in 0..20 {
+                        let at_home = std::thread::current().name() == Some("cmpth-background");
+                        (if at_home { &o } else { &h }).fetch_add(1, SeqCst);
+                        S::block_on(S::sleep(US(20)));
+                        <S as SpawnableStackfulTaskSystem>::yield_now();
+                        JoinHandleLike::join(<S as SpawnableStackfulTaskSystem>::spawn(<S as SpawnableStackfulTaskSystem>::yield_now));
+                    }
+                    left.fetch_sub(1, SeqCst);
+                }));
+            }
+            until("tasks beside idle workers", || left.load(SeqCst) == 0);
+        }
+    });
+    println!("turns on the background thread {}, on idle workers {}", own.load(SeqCst), others.load(SeqCst));
+}
+
+#[test]
+fn everything_beside_idle_workers() {
+    beside_idle_workers::<DefaultDualTaskSystem>(|| {
+        for _ in 0..20 {
+            a_poll_that_waits();
+        }
+        collective::<DefaultDualTaskSystem>(200)
+    });
+    beside_idle_workers::<ParkDualTaskSystem>(|| {
+        stackless::<ParkDualTaskSystem>();
+        collective::<ParkDualTaskSystem>(200)
+    });
+    beside_idle_workers::<DefaultStackfulOnlyTaskSystem>(|| collective::<DefaultStackfulOnlyTaskSystem>(200));
+}

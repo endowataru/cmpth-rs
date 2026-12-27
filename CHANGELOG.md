@@ -80,8 +80,11 @@ without a deprecation cycle (see README "Status").
   - *Who*: `StackfulBackgroundSystem::background` and
     `StacklessBackgroundSystem::background` spawn a task that proceeds
     whatever the program's tasks do, and without a pool.  Systems whose
-    base is `OsSystem` have it; one thread runs the background tasks of a
-    system.  `BackgroundLoop` is the loop most such jobs need: a run at a
+    base is `OsSystem` have it; one thread at a time runs the background
+    tasks of a system, its own or an idle worker's (for
+    `DutyOptions::background_turn`, default 20 us), so a background task
+    must wait through the system, not block its OS thread.
+    `BackgroundLoop` is the loop most such jobs need: a run at a
     time or when rung, and a drop that waits for it.
   - A ready duty runs at once on a worker that loses nothing by it (an
     idle worker, or a task's `yield_now`), most valuable first: the

@@ -4,6 +4,9 @@
 //! Each system has one such pool, made at the first background task and
 //! kept for good: one worker on an OS thread of its own.  The operating
 //! system lets it proceed beside the program's workers, whatever they do.
+//! An idle worker of the program plays that worker for a turn now and then
+//! ([`Role`]), which saves waking the pool's thread; one thread at a time
+//! does.
 //! It is an ordinary worker but for two things:
 //!
 //! * its loop ([`Sleeper::round`]) is also the backup runner of the
@@ -18,12 +21,14 @@
 //! which under a nested system would be a worker of the system below.
 
 use std::any::TypeId;
-use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crossbeam_utils::CachePadded;
 
 use crate::os::OsSystem;
-use crate::resumable::common::duty::{now_ns, ns, DutyDomain, Sleeper};
+use crate::resumable::common::duty::{now_ns, ns, DutyDomain, Role, Sleeper};
 use crate::resumable::common::external_queue::{ExternalQueue, WakeHook};
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::common::thread::JoinHandle;
@@ -38,19 +43,61 @@ use crate::resumable::stackless::system::StacklessSchedulerSystem;
 use crate::traits::common::TlsSlot;
 use crate::traits::{StackfulBackgroundSystem, StacklessBackgroundSystem, StacklessTaskSystem};
 
+/// An entry of the list of all pools, one per system that has one.
+struct Listed {
+    system: TypeId,
+    /// The `&'static BackgroundPool<S>` of that system.
+    pool: *const (),
+    next: *mut Listed,
+}
+
+static POOLS: AtomicPtr<Listed> = AtomicPtr::new(std::ptr::null_mut());
+
 struct BackgroundPool<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>>> {
     sched: Arc<Scheduler<S>>,
-    sleeper: Sleeper,
+    sleeper: &'static Sleeper,
+    /// Away from the fields above, which every new task reads.
+    role: CachePadded<Role>,
+    /// When the turn of an idle worker ends.
+    until: CachePadded<AtomicU64>,
 }
 
 impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> BackgroundPool<S> {
     /// The system's pool, made now if there is none.
     fn get() -> &'static Self {
-        static POOLS: OnceLock<Mutex<HashMap<TypeId, usize>>> = OnceLock::new();
-        let mut m = POOLS.get_or_init(Default::default).lock().unwrap();
-        let p = *m.entry(TypeId::of::<S>()).or_insert_with(|| Self::start() as *const Self as usize);
-        // SAFETY: made for this `S`, below, and never freed.
-        unsafe { &*(p as *const Self) }
+        Self::find().unwrap_or_else(Self::make)
+    }
+
+    /// Takes no lock: every new task comes here.
+    fn find() -> Option<&'static Self> {
+        let mut p = POOLS.load(Ordering::Acquire);
+        // SAFETY: entries live forever and do not change once listed.
+        while let Some(l) = unsafe { p.as_ref() } {
+            if l.system == TypeId::of::<S>() {
+                // SAFETY: made for this `S`, in `make`, and never freed.
+                return Some(unsafe { &*(l.pool as *const Self) });
+            }
+            p = l.next;
+        }
+        None
+    }
+
+    #[cold]
+    fn make() -> &'static Self {
+        static MAKING: Mutex<()> = Mutex::new(());
+        let _g = MAKING.lock().unwrap();
+        // Another thread may have been faster.
+        if let Some(me) = Self::find() {
+            return me;
+        }
+        let me = Self::start();
+        let entry = Listed {
+            system: TypeId::of::<S>(),
+            pool: me as *const Self as *const (),
+            next: POOLS.load(Ordering::Relaxed),
+        };
+        POOLS.store(Box::leak(Box::new(entry)), Ordering::Release);
+        me
     }
 
     fn start() -> &'static Self {
@@ -66,14 +113,19 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
             async_task_pool: S::AsyncPool::new_pool(1, S::ASYNC_POOL_SIZE),
             recursion_pool: S::RecursionPool::new(1, recursion_pool_threshold::<S>()),
         });
-        let me: &'static Self = Box::leak(Box::new(BackgroundPool { sched, sleeper: Sleeper::default() }));
-        fn woken(s: *const ()) {
-            // SAFETY: a `&'static Sleeper`, below.
-            unsafe { &*(s as *const Sleeper) }.wake_by(0);
+        let sleeper: &'static Sleeper = Box::leak(Box::<CachePadded<Sleeper>>::default());
+        let role = Role::new(sleeper, <S::Duties as DutyDomain>::served(), Self::guest_turn);
+        let me: &'static Self = Box::leak(Box::new(BackgroundPool { sched, sleeper, role: CachePadded::new(role), until: CachePadded::new(AtomicU64::new(0)) }));
+        fn woken(r: *const ()) {
+            // SAFETY: a `&'static Role`, below.
+            unsafe { &*(r as *const Role) }.task_queued();
         }
-        // SAFETY: the sleeper is `'static` and `Sync`.
-        let hook = unsafe { WakeHook::new(&me.sleeper as *const Sleeper as *const (), woken) };
+        // SAFETY: the role is `'static` and `Sync`.
+        let hook = unsafe { WakeHook::new(&*me.role as *const Role as *const (), woken) };
         ExternalQueue::<S>::set_background_hook(&me.sched.external_queue, hook);
+        if let Some(r) = <S::Duties as DutyDomain>::served() {
+            r.add_role(&me.role);
+        }
         me.sched.workers[0].bind_scheduler(Arc::as_ptr(&me.sched));
         std::thread::Builder::new().name("cmpth-background".into()).spawn(move || me.work()).unwrap();
         me
@@ -85,7 +137,7 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
         S::worker_tls().set(wk as *const UltWorker<S> as *mut UltWorker<S>);
         crate::resumable::common::duty::precise_sleeps();
         if let Some(r) = <S::Duties as DutyDomain>::served() {
-            r.take_over(&self.sleeper);
+            r.take_over(self.sleeper);
         }
         S::loop_for_ever(wk, Self::rounds)
     }
@@ -94,16 +146,54 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
     fn rounds(wk: &UltWorker<S>) {
         let me = Self::get();
         let duties = <S::Duties as DutyDomain>::served();
+        // Held when the thread starts, and when a poll left the loop.
+        me.leave_role(true);
         loop {
-            me.sleeper.round(duties, || me.run_tasks(wk));
+            me.sleeper.round(duties, || {
+                if !me.role.take() {
+                    return false;
+                }
+                S::worker_tls().set(wk as *const UltWorker<S> as *mut UltWorker<S>);
+                let more = me.run_tasks(wk, Self::turn_end());
+                me.leave_role(false);
+                more
+            });
         }
     }
 
-    /// Run tasks for [`DutyOptions::background_turn`](crate::DutyOptions::background_turn);
-    /// whether some may be left.
-    fn run_tasks(&self, wk: &UltWorker<S>) -> bool {
-        let turn = ns(<S::Duties as DutyDomain>::registry().options().background_turn);
-        let mut since = None;
+    /// The pool's thread gives the role back.  Until it takes it again it is
+    /// no worker: the duties it runs must not touch the queue of one that
+    /// another thread may be playing.
+    fn leave_role(&self, more: bool) {
+        S::worker_tls().set(std::ptr::null_mut());
+        self.role.give_back(more);
+    }
+
+    /// A turn of the worker on the thread of an idle worker, which holds
+    /// the role.
+    fn guest_turn() {
+        let me = Self::get();
+        let wk = &me.sched.workers[0];
+        let slot = S::worker_tls();
+        let old = slot.get();
+        slot.set(wk as *const UltWorker<S> as *mut UltWorker<S>);
+        me.until.store(Self::turn_end(), Ordering::Relaxed);
+        S::loop_as_guest(wk, |wk| {
+            let me = Self::get();
+            me.run_tasks(wk, me.until.load(Ordering::Relaxed));
+        });
+        let more = now_ns() >= me.until.load(Ordering::Relaxed);
+        slot.set(old);
+        me.role.give_back(more);
+    }
+
+    /// When a turn that starts now ends ([`DutyOptions::background_turn`](crate::DutyOptions::background_turn)).
+    fn turn_end() -> u64 {
+        now_ns().saturating_add(ns(<S::Duties as DutyDomain>::registry().options().background_turn))
+    }
+
+    /// Run tasks for a while; whether some may be left.
+    fn run_tasks(&self, wk: &UltWorker<S>, until: u64) -> bool {
         loop {
             // Tasks woken from outside go behind those that yielded, not
             // ahead of them, so that each gets its turn.
@@ -111,9 +201,8 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
                 wk.defer(c.into());
             }
             let Some(c) = wk.try_pop() else { return false };
-            let since = *since.get_or_insert_with(now_ns);
             c.run_on(wk);
-            if now_ns().saturating_sub(since) >= turn {
+            if now_ns() >= until {
                 return true;
             }
         }

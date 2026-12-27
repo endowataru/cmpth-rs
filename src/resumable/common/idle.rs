@@ -1,6 +1,7 @@
 //! Idle policies ([`IdlePolicy`]) and the context the worker loop gives
 //! them ([`IdleCx`]).
 
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex};
@@ -19,13 +20,42 @@ pub struct IdleCx<'a, S: WorkerSystem> {
     me: usize,
     retry: bool,
     finished: &'a AtomicBool,
-    _s: PhantomData<fn() -> S>,
+    watch: &'a Watch<S>,
 }
 
 impl<'a, S: WorkerSystem> IdleCx<'a, S> {
     #[inline(always)]
-    pub(crate) fn new(me: usize, retry: bool, finished: &'a AtomicBool) -> Self {
-        IdleCx { me, retry, finished, _s: PhantomData }
+    pub(crate) fn new(me: usize, retry: bool, finished: &'a AtomicBool, watch: &'a Watch<S>) -> Self {
+        IdleCx { me, retry, finished, watch }
+    }
+}
+
+/// Whether an idle worker is one that looks for background tasks again and
+/// again ([`DutyRegistry::watch`](crate::resumable::common::duty::DutyRegistry::watch)):
+/// from the first time its policy runs the duties until it finds work,
+/// parks or stops.
+pub(crate) struct Watch<S>(Cell<bool>, PhantomData<fn() -> S>);
+
+impl<S: WorkerSystem> Watch<S> {
+    pub(crate) fn new() -> Self {
+        Watch(Cell::new(false), PhantomData)
+    }
+
+    #[inline(always)]
+    fn begin(&self) {
+        if !self.0.get() {
+            self.0.set(S::Duties::served().is_some_and(|r| r.watch()));
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn end(&self) {
+        if self.0.get() {
+            self.0.set(false);
+            if let Some(r) = S::Duties::served() {
+                r.unwatch();
+            }
+        }
     }
 }
 
@@ -54,7 +84,14 @@ impl<S: WorkerSystem> IdleContext for IdleCx<'_, S> {
 
     #[inline(always)]
     fn parking(&self) {
+        self.watch.end();
         <S::Observe as SchedObserver>::park(self.me);
+    }
+
+    #[inline(always)]
+    fn run_duties(&self) {
+        self.watch.begin();
+        S::Duties::run_idle();
     }
 
     #[inline(always)]
@@ -113,6 +150,11 @@ impl<C: IdleContext> IdleContext for NoRetry<'_, C> {
     #[inline(always)]
     fn woke(&self) {
         self.0.woke();
+    }
+
+    #[inline(always)]
+    fn run_duties(&self) {
+        self.0.run_duties();
     }
 }
 

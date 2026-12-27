@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::resumable::common::deque::{Steal, WorkerRunQueue};
 use crate::resumable::common::external_queue::WakeHook;
 use crate::resumable::common::dispatch::{DispatchPolicy, Site, TaskSources};
-use crate::resumable::common::idle::{IdleCx, IdlePolicy, is_every};
+use crate::resumable::common::idle::{IdleCx, IdlePolicy, Watch, is_every};
 use crate::resumable::common::observe::{SchedObserver, StealOutcome};
 use crate::resumable::common::worker_hooks::HooksSlot;
 use crate::resumable::common::lookup::CurrentLookup;
@@ -300,18 +300,21 @@ where
 {
     let me = wk.num();
     let mut ep = <S::Idle as IdlePolicy>::Episode::default();
+    let watch = Watch::<S>::new();
     while !pool.finished.load(Ordering::Acquire) {
         match next_task::<S, _>(wk, &external, Site::Loop) {
             Steal::Success(c) => {
-                pool.idle.work_found(&mut ep, &IdleCx::<S>::new(me, false, &pool.finished));
+                pool.idle.work_found(&mut ep, &IdleCx::<S>::new(me, false, &pool.finished, &watch));
+                watch.end();
                 c.run_on(wk);
             }
             s => {
                 <S::Observe as SchedObserver>::idle(me);
-                pool.idle.no_work_found(&mut ep, &IdleCx::<S>::new(me, matches!(s, Steal::Retry), &pool.finished));
+                pool.idle.no_work_found(&mut ep, &IdleCx::<S>::new(me, matches!(s, Steal::Retry), &pool.finished, &watch));
             }
         }
     }
+    watch.end();
 }
 
 /// The default of [`WorkerSystem::DEFERRED_YIELD_INTERVAL`] and of the
