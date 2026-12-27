@@ -9,7 +9,7 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    FixedCap, FutexWait, GoCap, HalfCap, IdleConfig, JoinHandleLike, ParkIdle, SearchIdle, SpawnableStackfulTaskSystem, StackfulBuilder, StacklessBuilder,
+    FixedCap, HalfCap, IdleConfig, JoinHandleLike, ParkIdle, SearchIdle, SpawnableStackfulTaskSystem, StackfulBuilder, StacklessBuilder,
     StackfulInitSystem, StacklessInitSystem, UltAsyncConfig, UltAsyncSystem, UltConfig,
 };
 
@@ -184,31 +184,45 @@ macro_rules! suite {
     };
 }
 
+/// Defines an `IdleConfig` that differs from the default in `$b`.
+macro_rules! config {
+    ($(#[$a:meta])* $t:ident { $($b:tt)* }) => {
+        $(#[$a])*
+        pub struct $t;
+
+        cmpth::impl_with_defaults! {
+            impl IdleConfig for $t { $($b)* }
+        }
+    };
+}
+
+config!(OnCondvar { type Wait = cmpth::CondvarWait; });
+config!(Half { type Cap = HalfCap; });
+config!(One { type Cap = FixedCap<1>; });
+
 suite!(park, ParkIdle);
-suite!(park_condvar, ParkIdle<cmpth::CondvarWait>);
+suite!(park_condvar, ParkIdle<OnCondvar>);
 suite!(search_go, SearchIdle);
-suite!(search_half, SearchIdle<HalfCap>);
-suite!(search_one, SearchIdle<FixedCap<1>>);
+suite!(search_half, SearchIdle<Half>);
+suite!(search_one, SearchIdle<One>);
 
+config!(
 /// Parks after the first empty round.
-pub struct ParkAtOnce;
-
-impl IdleConfig for ParkAtOnce {
+ParkAtOnce {
     const SPIN_ROUNDS: u32 = 0;
     const YIELD_ROUNDS: u32 = 0;
     const SEARCH_LIMIT: Duration = Duration::ZERO;
-}
+});
 
+config!(
 /// Intervals that are no powers of two, and one that is off.
-pub struct OddIntervals;
-
-impl IdleConfig for OddIntervals {
+OddIntervals {
     const YIELD_INTERVAL: u32 = 0;
     const DUTY_INTERVAL: u32 = 3;
     const CLOCK_INTERVAL: u32 = 7;
     const AVERAGE_WINDOW: u32 = 1;
-}
+});
 
-suite!(park_at_once, ParkIdle<FutexWait, ParkAtOnce>);
-suite!(search_never, SearchIdle<GoCap, FutexWait, ParkAtOnce>);
-suite!(search_odd, SearchIdle<GoCap, FutexWait, OddIntervals>);
+suite!(park_at_once, ParkIdle<ParkAtOnce>);
+suite!(search_never, SearchIdle<ParkAtOnce>);
+suite!(search_odd, SearchIdle<OddIntervals>);

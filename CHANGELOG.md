@@ -19,14 +19,30 @@ without a deprecation cycle (see README "Status").
   write `CombiningDelegator<S, C>` for `CombiningDelegator<S, C, K>`.
   `FnConsumer` has no bound; a bounded delegator needs a consumer of its
   own.
+- The idle policies have one type parameter, an `IdleConfig` (see Added)
+  that names their parts.  `ParkIdle`, `SearchIdle` and
+  `ParkDualTaskSystem` as such are unchanged; for `SearchIdle<HalfCap>`
+  write `SearchIdle<MyIdle>` with
+
+  ```rust
+  struct MyIdle;
+  cmpth::impl_with_defaults! {
+      impl cmpth::IdleConfig for MyIdle {
+          type Cap = cmpth::HalfCap;
+      }
+  }
+  ```
+
+  and for `ParkIdle<CondvarWait>` one with `type Wait = cmpth::CondvarWait;`.
 
 ### Added
 
 - **More of the scheduler's numbers can be set**, with the previous values
   as defaults:
-  - `IdleConfig`, the last type parameter of `ParkIdle` and `SearchIdle`:
-    their counts and times.  Implement it on a marker type to change some
-    of them (`ParkIdle<FutexWait, MyIdle>`).
+  - `IdleConfig`, the type parameter of `SpinIdle`, `ParkIdle` and
+    `SearchIdle`: their counts and times, and the `Wait` and `Cap` they
+    use.  Implement it on a marker type with `impl_with_defaults!` to
+    change some of them (`ParkIdle<MyIdle>`).
   - `UltConfig::DEFERRED_YIELD_INTERVAL` and
     `UltDualConfig::DEFERRED_YIELD_INTERVAL` (10 us): how often a worker
     with only deferred tasks yields its base thread.

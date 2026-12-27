@@ -140,22 +140,34 @@ impl<C: IdleContext> IdleContext for NoRetry<'_, C> {
 // IdleConfig
 // ---------------------------------------------------------------------------
 
-/// The numbers of the standard idle policies.  A *round* is one search that
-/// found nothing.  Implement it on a marker type, giving only what differs,
-/// and name that in the policy:
+/// The parts and numbers of the standard idle policies.  A *round* is one
+/// search that found nothing.  Implement it on a marker type with
+/// [`impl_with_defaults!`](crate::impl_with_defaults), giving only what
+/// differs, and name that in the policy:
 ///
 /// ```
-/// use cmpth::{FutexWait, IdleConfig, ParkIdle};
+/// use cmpth::{HalfCap, SearchIdle};
 ///
-/// struct LongSpin;
+/// struct EagerSearch;
 ///
-/// impl IdleConfig for LongSpin {
-///     const SPIN_ROUNDS: u32 = 1024;
+/// cmpth::impl_with_defaults! {
+///     impl cmpth::IdleConfig for EagerSearch {
+///         type Cap = HalfCap;
+///         const SEARCH_FACTOR: u32 = 4;
+///     }
 /// }
 ///
-/// type Idle = ParkIdle<FutexWait, LongSpin>;
+/// type Idle = SearchIdle<EagerSearch>;
 /// ```
 pub trait IdleConfig: 'static {
+    /// [`ParkIdle`], [`SearchIdle`]: how a parked worker blocks its OS
+    /// thread.  [`FutexWait`] by default.
+    type Wait: ParkWait;
+
+    /// [`SearchIdle`]: how many workers may search at once.  [`GoCap`] by
+    /// default.
+    type Cap: SearchCap;
+
     /// [`ParkIdle`]: rounds that only spin, before the first yield.
     const SPIN_ROUNDS: u32 = 64;
 
@@ -196,7 +208,9 @@ pub trait IdleConfig: 'static {
 /// The default [`IdleConfig`].
 pub struct DefaultIdleConfig;
 
-impl IdleConfig for DefaultIdleConfig {}
+crate::impl_with_defaults! {
+    impl IdleConfig for DefaultIdleConfig {}
+}
 
 /// Whether `round` is one of every `interval` rounds; never if that is 0.
 #[inline(always)]
@@ -254,8 +268,8 @@ impl<N: IdleConfig> IdlePolicy for SpinIdle<N> {
 // ---------------------------------------------------------------------------
 
 /// Spins, then yields, then blocks the OS thread until a producer wakes it,
-/// through `W` ([`FutexWait`] by default, [`CondvarWait`]).  `N` says for
-/// how many rounds ([`IdleConfig`]).
+/// through `N::Wait` ([`FutexWait`] by default, [`CondvarWait`]).  `N` also
+/// says for how many rounds ([`IdleConfig`]).
 ///
 /// Blocks the *OS thread*: the pool's `Base` must be a system whose threads
 /// are OS threads (`OsSystem`); parking a worker that is itself a user-level
@@ -280,16 +294,16 @@ impl<N: IdleConfig> IdlePolicy for SpinIdle<N> {
 /// search finds the work. The fences are required on weak-memory hardware:
 /// neither the deque push nor a `SeqCst` RMW alone orders a store before a
 /// later load on another location.
-pub struct ParkIdle<W: ParkWait = FutexWait, N: IdleConfig = DefaultIdleConfig> {
+pub struct ParkIdle<N: IdleConfig = DefaultIdleConfig> {
     sleepers: AtomicUsize,
     epoch: AtomicU32,
-    wait: W,
+    wait: N::Wait,
     _config: PhantomData<fn() -> N>,
 }
 
-impl<W: ParkWait, N: IdleConfig> Default for ParkIdle<W, N> {
+impl<N: IdleConfig> Default for ParkIdle<N> {
     fn default() -> Self {
-        ParkIdle { sleepers: AtomicUsize::new(0), epoch: AtomicU32::new(0), wait: W::default(), _config: PhantomData }
+        ParkIdle { sleepers: AtomicUsize::new(0), epoch: AtomicU32::new(0), wait: N::Wait::default(), _config: PhantomData }
     }
 }
 
@@ -467,7 +481,7 @@ pub struct ParkEpisode {
     timed: bool,
 }
 
-impl<W: ParkWait, N: IdleConfig> ParkIdle<W, N> {
+impl<N: IdleConfig> ParkIdle<N> {
     #[inline(never)]
     fn wake_one(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -482,7 +496,7 @@ impl<W: ParkWait, N: IdleConfig> ParkIdle<W, N> {
     }
 }
 
-impl<W: ParkWait, N: IdleConfig> IdlePolicy for ParkIdle<W, N> {
+impl<N: IdleConfig> IdlePolicy for ParkIdle<N> {
     type Episode = ParkEpisode;
 
     #[inline]
@@ -595,8 +609,9 @@ impl<const N: usize> SearchCap for FixedCap<N> {
 /// The standard parking idle policy: a few idle workers search, the others
 /// park ([`ParkIdle`]'s protocol, on a futex).
 ///
-/// * At most `C::cap` workers search at once (Go and Tokio limit their
-///   spinning threads the same way); a worker over the cap parks at once.
+/// * At most [`N::Cap`](IdleConfig::Cap) workers search at once (Go and
+///   Tokio limit their spinning threads the same way); a worker over the cap
+///   parks at once.
 /// * A searcher spins for a multiple
 ///   ([`SEARCH_FACTOR`](IdleConfig::SEARCH_FACTOR)) of the average length of
 ///   its own past idle periods if that average is below
@@ -617,20 +632,18 @@ impl<const N: usize> SearchCap for FixedCap<N> {
 /// searcher (and then the registration, or the searcher sees the work) or
 /// the searcher's last search sees the work.  A worker over the cap
 /// increments `searching` only briefly and goes the same way.
-pub struct SearchIdle<C: SearchCap = GoCap, W: ParkWait = FutexWait, N: IdleConfig = DefaultIdleConfig> {
-    park: ParkIdle<W, N>,
+pub struct SearchIdle<N: IdleConfig = DefaultIdleConfig> {
+    park: ParkIdle<N>,
     searching: AtomicUsize,
     workers: AtomicUsize,
-    _cap: std::marker::PhantomData<C>,
 }
 
-impl<C: SearchCap, W: ParkWait, N: IdleConfig> Default for SearchIdle<C, W, N> {
+impl<N: IdleConfig> Default for SearchIdle<N> {
     fn default() -> Self {
         SearchIdle {
             park: ParkIdle::default(),
             searching: AtomicUsize::new(0),
             workers: AtomicUsize::new(1),
-            _cap: std::marker::PhantomData,
         }
     }
 }
@@ -648,12 +661,12 @@ pub struct SearchEpisode {
     spin_ns: u64,
 }
 
-impl<C: SearchCap, W: ParkWait, N: IdleConfig> SearchIdle<C, W, N> {
+impl<N: IdleConfig> SearchIdle<N> {
     /// Become a searcher if the cap allows; `now` starts the spin.
     fn try_search(&self, ep: &mut SearchEpisode, now: Instant) -> bool {
         let n = self.searching.fetch_add(1, Ordering::SeqCst);
         let parked = self.park.sleepers.load(Ordering::Relaxed);
-        if n < C::cap(self.workers.load(Ordering::Relaxed), parked, n) {
+        if n < <N::Cap as SearchCap>::cap(self.workers.load(Ordering::Relaxed), parked, n) {
             ep.search_since = Some(now);
             ep.park.rounds = 0;
             true
@@ -689,7 +702,7 @@ impl<C: SearchCap, W: ParkWait, N: IdleConfig> SearchIdle<C, W, N> {
     }
 }
 
-impl<C: SearchCap, W: ParkWait, N: IdleConfig> IdlePolicy for SearchIdle<C, W, N> {
+impl<N: IdleConfig> IdlePolicy for SearchIdle<N> {
     type Episode = SearchEpisode;
 
     fn set_workers(&self, n: usize) {
