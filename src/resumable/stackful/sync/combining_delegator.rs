@@ -21,13 +21,12 @@
 //! The callers are served in the order they queue, but the holder serves
 //! everyone queued behind it before it returns, however long the queue
 //! keeps growing (a caller that holds the lock once was measured stuck for
-//! 0.66 s under a steady stream).  A nonzero [`CombiningConfig::BOUND`]
-//! caps that, as CCSynch does: after `BOUND` requests of others the holder
-//! hands the lock to the next queued caller, which runs its own request and
-//! carries on.
+//! 0.66 s under a steady stream).  A nonzero
+//! [`DelegatorConsumer::HOLDER_BOUND`] caps that, as CCSynch does: after so
+//! many requests of others the holder hands the lock to the next queued
+//! caller, which runs its own request and carries on.
 
 use std::cell::{Cell, UnsafeCell};
-use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::ptr::null_mut;
@@ -48,8 +47,8 @@ struct Node<S: SuspendableSystem, C: DelegatorConsumer<S>> {
     next: AtomicPtr<Node<S, C>>,
     req: MaybeUninit<C::Request<'static>>,
     slot: CallSlot<S, C::Response>,
-    /// Set by a holder that handed the lock to this caller (past `BOUND`)
-    /// before waking it: its request has not run.
+    /// Set by a holder that handed the lock to this caller (past
+    /// `HOLDER_BOUND`) before waking it: its request has not run.
     handed: Cell<bool>,
 }
 
@@ -62,41 +61,26 @@ impl<S: SuspendableSystem, C: DelegatorConsumer<S>> Node<S, C> {
     }
 }
 
-/// How a [`CombiningDelegator`] holder serves the others; every item has
-/// a default, so a config names only what it changes.
-pub trait CombiningConfig: 'static {
-    /// Requests of others one holder serves before it hands the lock to
-    /// the next queued caller (see the module docs); 0: no bound.
-    const BOUND: usize = 0;
-}
-
-/// The defaults: no bound.
-pub struct DefaultCombining;
-
-impl CombiningConfig for DefaultCombining {}
-
-/// On its own cache line: every caller swaps `tail`.  `K`: see
-/// [`CombiningConfig`].
-pub struct CombiningDelegator<S: SuspendableSystem, C: DelegatorConsumer<S>, K: CombiningConfig = DefaultCombining> {
+/// On its own cache line: every caller swaps `tail`.
+pub struct CombiningDelegator<S: SuspendableSystem, C: DelegatorConsumer<S>> {
     tail: AtomicPtr<Node<S, C>>,
     consumer: UnsafeCell<C>,
     /// Holds nothing: aligns and pads the whole.
     _line: CachePadded<()>,
-    _config: PhantomData<K>,
 }
 
 // SAFETY: the consumer is only touched by the lock holder.
-unsafe impl<S: SuspendableSystem, C: DelegatorConsumer<S>, K: CombiningConfig> Send for CombiningDelegator<S, C, K> {}
-unsafe impl<S: SuspendableSystem, C: DelegatorConsumer<S>, K: CombiningConfig> Sync for CombiningDelegator<S, C, K> {}
+unsafe impl<S: SuspendableSystem, C: DelegatorConsumer<S>> Send for CombiningDelegator<S, C> {}
+unsafe impl<S: SuspendableSystem, C: DelegatorConsumer<S>> Sync for CombiningDelegator<S, C> {}
 
-impl<S, C, K: CombiningConfig> CombiningDelegator<S, C, K>
+impl<S, C> CombiningDelegator<S, C>
 where
     S: SuspendableSystem,
     S::SuspendedThread: StackfulResumable<S>,
     C: DelegatorConsumer<S>,
 {
     pub fn new(consumer: C) -> Self {
-        CombiningDelegator { tail: AtomicPtr::new(null_mut()), consumer: UnsafeCell::new(consumer), _line: CachePadded::new(()), _config: PhantomData }
+        CombiningDelegator { tail: AtomicPtr::new(null_mut()), consumer: UnsafeCell::new(consumer), _line: CachePadded::new(()) }
     }
 
     /// Holder only.
@@ -107,10 +91,10 @@ where
 
     /// As the holder whose node is `me`: run the queued requests behind it
     /// until the queue is released (returns null) or handed to a
-    /// `with_lock` caller or, past `BOUND`, to the next caller (returns its
-    /// node).  `own` is the
-    /// holder's own deferred call, if any; the queue is not released before
-    /// it completes, and the second result says whether it still has not.
+    /// `with_lock` caller or, past `HOLDER_BOUND`, to the next caller
+    /// (returns its node).  `own` is the holder's own deferred call, if any;
+    /// the queue is not released before it completes, and the second result
+    /// says whether it still has not.
     #[inline]
     fn drain(&self, me: *mut Node<S, C>, mut own: Option<&CallSlot<S, C::Response>>) -> (*mut Node<S, C>, bool) {
         let mut cur = me;
@@ -163,8 +147,8 @@ where
             if next.addr() & LOCK != 0 {
                 return (next.map_addr(|a| a & !LOCK), own.is_some());
             }
-            if K::BOUND != 0 {
-                if served == K::BOUND {
+            if C::HOLDER_BOUND != 0 {
+                if served == C::HOLDER_BOUND {
                     unsafe { (*next).handed.set(true) };
                     return (next, own.is_some());
                 }
@@ -221,7 +205,7 @@ where
     }
 }
 
-impl<S, C, K: CombiningConfig> DelegatorTrait<S, C> for CombiningDelegator<S, C, K>
+impl<S, C> DelegatorTrait<S, C> for CombiningDelegator<S, C>
 where
     S: SuspendableSystem,
     S::SuspendedThread: StackfulResumable<S>,
@@ -241,8 +225,8 @@ where
             // request out before waking us.
             unsafe { (*me).req.as_mut_ptr().cast::<C::Request<'_>>().write(req.take().unwrap_unchecked()) };
         });
-        // Handed the lock past `BOUND`: our request is still in the node.
-        if !queued || (K::BOUND != 0 && unsafe { (*me).handed.get() }) {
+        // Handed the lock past `HOLDER_BOUND`: our request is still in the node.
+        if !queued || (C::HOLDER_BOUND != 0 && unsafe { (*me).handed.get() }) {
             let req = if queued {
                 unsafe { (*me).req.as_ptr().cast::<C::Request<'_>>().read() }
             } else {

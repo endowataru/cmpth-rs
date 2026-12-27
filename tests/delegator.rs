@@ -24,13 +24,14 @@ use common::*;
 type U = DefaultDualTaskSystem;
 
 /// Adds the request to a total that only the delegator protects; responds
-/// with the new total.
+/// with the new total.  `B`: its `HOLDER_BOUND`.
 #[derive(Default)]
-struct Counter {
+struct Counter<const B: usize = 0> {
     total: u64,
 }
 
-impl<S: SuspendableSystem> DelegatorConsumer<S> for Counter {
+impl<S: SuspendableSystem, const B: usize> DelegatorConsumer<S> for Counter<B> {
+    const HOLDER_BOUND: usize = B;
     type Request<'a> = u64;
     type Response = u64;
     fn execute(&mut self, req: u64, _cx: &mut CallCx<'_, S, u64>) -> Poll<u64> {
@@ -43,19 +44,20 @@ impl<S: SuspendableSystem> DelegatorConsumer<S> for Counter {
 }
 
 /// Defers every call; `progress` completes the oldest with twice its
-/// request.
-struct Gate<S: SuspendableSystem> {
+/// request.  `B`: its `HOLDER_BOUND`.
+struct Gate<S: SuspendableSystem, const B: usize = 0> {
     pending: VecDeque<(u64, Completion<S, u64>)>,
     completed: u64,
 }
 
-impl<S: SuspendableSystem> Default for Gate<S> {
+impl<S: SuspendableSystem, const B: usize> Default for Gate<S, B> {
     fn default() -> Self {
         Gate { pending: VecDeque::new(), completed: 0 }
     }
 }
 
-impl<S: SuspendableSystem> DelegatorConsumer<S> for Gate<S> {
+impl<S: SuspendableSystem, const B: usize> DelegatorConsumer<S> for Gate<S, B> {
+    const HOLDER_BOUND: usize = B;
     type Request<'a> = u64;
     type Response = u64;
     fn execute(&mut self, req: u64, cx: &mut CallCx<'_, S, u64>) -> Poll<u64> {
@@ -115,10 +117,10 @@ where
     Arc::try_unwrap(del).ok().expect("delegator still shared")
 }
 
-fn counter_case<S: SpawnableStackfulTaskSystem + SuspendableSystem, D: Delegator<S, Counter>>() {
+fn counter_case<S: SpawnableStackfulTaskSystem + SuspendableSystem, const B: usize, D: Delegator<S, Counter<B>>>() {
     const T: u64 = 8;
     const N: u64 = 3000;
-    let del = hammer::<S, Counter, D>(T, N, Counter::default(), |d, _| {
+    let del = hammer::<S, Counter<B>, D>(T, N, Counter::default(), |d, _| {
         let r = d.call(1);
         assert!(r >= 1);
     });
@@ -126,10 +128,10 @@ fn counter_case<S: SpawnableStackfulTaskSystem + SuspendableSystem, D: Delegator
     drop(del);
 }
 
-fn gate_case<S: SpawnableStackfulTaskSystem + SuspendableSystem, D: Delegator<S, Gate<S>>>() {
+fn gate_case<S: SpawnableStackfulTaskSystem + SuspendableSystem, const B: usize, D: Delegator<S, Gate<S, B>>>() {
     const T: u64 = 6;
     const N: u64 = 1000;
-    let del = hammer::<S, Gate<S>, D>(T, N, Gate::default(), |d, i| {
+    let del = hammer::<S, Gate<S, B>, D>(T, N, Gate::default(), |d, i| {
         assert_eq!(d.call(i), i * 2);
     });
     assert_eq!(del.with_lock(|g| (g.completed, g.pending.len())), (T * N, 0));
@@ -154,10 +156,10 @@ fn fn_case<S: SpawnableStackfulTaskSystem + SuspendableSystem, D: Delegator<S, F
     assert_eq!(del.run(|| unsafe { *total.0.get() }), T * N);
 }
 
-fn lock_case<S: SpawnableStackfulTaskSystem + SuspendableSystem, D: Delegator<S, Counter>>() {
+fn lock_case<S: SpawnableStackfulTaskSystem + SuspendableSystem, const B: usize, D: Delegator<S, Counter<B>>>() {
     const T: u64 = 8;
     const N: u64 = 2000;
-    let del = hammer::<S, Counter, D>(T, N, Counter::default(), |d, i| {
+    let del = hammer::<S, Counter<B>, D>(T, N, Counter::default(), |d, i| {
         if i % 3 == 0 {
             d.with_lock(|c| {
                 let t = c.total;
@@ -176,12 +178,12 @@ type Os<C> = <OsSystem as DelegationSystem>::Delegator<C>;
 
 #[test]
 fn mcs_on_ults_counter() {
-    with_watchdog(|| run(4, counter_case::<U, Mcs<Counter>>));
+    with_watchdog(|| run(4, counter_case::<U, 0, Mcs<Counter>>));
 }
 
 #[test]
 fn mcs_on_ults_gate() {
-    with_watchdog(|| run(4, gate_case::<U, Mcs<Gate<U>>>));
+    with_watchdog(|| run(4, gate_case::<U, 0, Mcs<Gate<U>>>));
 }
 
 #[test]
@@ -191,19 +193,19 @@ fn mcs_on_ults_fn() {
 
 #[test]
 fn mcs_on_ults_lock() {
-    with_watchdog(|| run(4, lock_case::<U, Mcs<Counter>>));
+    with_watchdog(|| run(4, lock_case::<U, 0, Mcs<Counter>>));
 }
 
 type Ring<C> = cmpth::resumable::stackful::sync::RingBufDelegator<U, C>;
 
 #[test]
 fn ring_on_ults_counter() {
-    with_watchdog(|| run(4, counter_case::<U, Ring<Counter>>));
+    with_watchdog(|| run(4, counter_case::<U, 0, Ring<Counter>>));
 }
 
 #[test]
 fn ring_on_ults_gate() {
-    with_watchdog(|| run(4, gate_case::<U, Ring<Gate<U>>>));
+    with_watchdog(|| run(4, gate_case::<U, 0, Ring<Gate<U>>>));
 }
 
 #[test]
@@ -213,71 +215,60 @@ fn ring_on_ults_fn() {
 
 #[test]
 fn ring_on_ults_lock() {
-    with_watchdog(|| run(4, lock_case::<U, Ring<Counter>>));
+    with_watchdog(|| run(4, lock_case::<U, 0, Ring<Counter>>));
 }
 
 #[test]
 fn combining_on_ults() {
     with_watchdog(|| {
         run(4, || {
-            counter_case::<U, CombiningDelegator<U, Counter>>();
-            gate_case::<U, CombiningDelegator<U, Gate<U>>>();
+            counter_case::<U, 0, CombiningDelegator<U, Counter>>();
+            gate_case::<U, 0, CombiningDelegator<U, Gate<U>>>();
             fn_case::<U, CombiningDelegator<U, FnConsumer>>();
-            lock_case::<U, CombiningDelegator<U, Counter>>();
+            lock_case::<U, 0, CombiningDelegator<U, Counter>>();
         })
     });
-}
-
-struct Bound1;
-impl cmpth::CombiningConfig for Bound1 {
-    const BOUND: usize = 1;
-}
-
-struct Bound2;
-impl cmpth::CombiningConfig for Bound2 {
-    const BOUND: usize = 2;
 }
 
 /// A bound of 1 or 2 hands the lock over on almost every request.
+fn bounded_cases<S: SpawnableStackfulTaskSystem + SuspendableSystem>()
+where
+    S::SuspendedThread: cmpth::StackfulResumable<S>,
+{
+    counter_case::<S, 1, CombiningDelegator<S, Counter<1>>>();
+    counter_case::<S, 2, CombiningDelegator<S, Counter<2>>>();
+    gate_case::<S, 1, CombiningDelegator<S, Gate<S, 1>>>();
+    lock_case::<S, 1, CombiningDelegator<S, Counter<1>>>();
+    lock_case::<S, 2, CombiningDelegator<S, Counter<2>>>();
+}
+
 #[test]
 fn bounded_combining_on_ults() {
-    with_watchdog(|| {
-        run(4, || {
-            counter_case::<U, CombiningDelegator<U, Counter, Bound1>>();
-            gate_case::<U, CombiningDelegator<U, Gate<U>, Bound1>>();
-            fn_case::<U, CombiningDelegator<U, FnConsumer, Bound2>>();
-            lock_case::<U, CombiningDelegator<U, Counter, Bound1>>();
-        })
-    });
+    with_watchdog(|| run(4, bounded_cases::<U>));
 }
 
 #[test]
 fn bounded_combining_on_os_threads() {
-    with_watchdog(|| {
-        counter_case::<OsSystem, CombiningDelegator<OsSystem, Counter, Bound1>>();
-        gate_case::<OsSystem, CombiningDelegator<OsSystem, Gate<OsSystem>, Bound1>>();
-        fn_case::<OsSystem, CombiningDelegator<OsSystem, FnConsumer, Bound2>>();
-        lock_case::<OsSystem, CombiningDelegator<OsSystem, Counter, Bound1>>();
-    });
+    with_watchdog(bounded_cases::<OsSystem>);
 }
 
 #[test]
 fn os_on_os_threads() {
     with_watchdog(|| {
-        counter_case::<OsSystem, Os<Counter>>();
-        gate_case::<OsSystem, Os<Gate<OsSystem>>>();
+        counter_case::<OsSystem, 0, Os<Counter>>();
+        gate_case::<OsSystem, 0, Os<Gate<OsSystem>>>();
         fn_case::<OsSystem, Os<FnConsumer>>();
-        lock_case::<OsSystem, Os<Counter>>();
+        lock_case::<OsSystem, 0, Os<Counter>>();
     });
 }
 
 #[test]
 fn combining_on_os_threads() {
     with_watchdog(|| {
-        counter_case::<OsSystem, CombiningDelegator<OsSystem, Counter>>();
-        gate_case::<OsSystem, CombiningDelegator<OsSystem, Gate<OsSystem>>>();
+        counter_case::<OsSystem, 0, CombiningDelegator<OsSystem, Counter>>();
+        gate_case::<OsSystem, 0, CombiningDelegator<OsSystem, Gate<OsSystem>>>();
         fn_case::<OsSystem, CombiningDelegator<OsSystem, FnConsumer>>();
-        lock_case::<OsSystem, CombiningDelegator<OsSystem, Counter>>();
+        lock_case::<OsSystem, 0, CombiningDelegator<OsSystem, Counter>>();
     });
 }
 
