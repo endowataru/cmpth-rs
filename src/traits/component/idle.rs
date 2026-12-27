@@ -13,7 +13,6 @@
 //! `resumable::common::idle`.
 
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 /// The duties an idle worker can serve: the system's duty registry, or
 /// nothing.  Every call is cheap when there are no duties.
@@ -25,18 +24,6 @@ pub trait IdleDuties {
     /// How long a worker should spin before it parks, given the duties'
     /// wait periods; 0 without duties.
     fn wait_spin_ns() -> u64;
-
-    /// Before parking: if the worker should keep the duties' due times, set
-    /// `timed` and return how long it may sleep.
-    fn park_timeout(timed: &mut bool) -> Option<Duration>;
-
-    /// A worker that kept the due times (`timed`) found work; clears
-    /// `timed`.
-    fn idle_done(timed: &mut bool);
-
-    /// The pool shuts down: give back the due times if one of its workers
-    /// keeps them.
-    fn release_timed();
 }
 
 /// What an idle policy may use from the worker that calls it: whether the
@@ -78,18 +65,6 @@ pub trait IdleContext {
     fn duty_wait_spin_ns(&self) -> u64 {
         Self::Duties::wait_spin_ns()
     }
-
-    /// [`IdleDuties::park_timeout`] of the system's duties.
-    #[inline(always)]
-    fn duty_park_timeout(&self, timed: &mut bool) -> Option<Duration> {
-        Self::Duties::park_timeout(timed)
-    }
-
-    /// [`IdleDuties::idle_done`] of the system's duties.
-    #[inline(always)]
-    fn duty_idle_done(&self, timed: &mut bool) {
-        Self::Duties::idle_done(timed)
-    }
 }
 
 /// Idle/wakeup protocol of one worker pool. One value is shared by all
@@ -115,7 +90,7 @@ pub trait IdleContext {
 /// the base thread's yield.  A policy should run the duties
 /// ([`IdleContext::run_duties`]) where it already does something slow, as
 /// the standard ones do; a policy that never does leaves them to the
-/// keeper.  `shutdown` gets the duties alone.
+/// duty service's backup runner.
 pub trait IdlePolicy: Default + Send + Sync + 'static {
     /// Per-worker state for one idle episode (round counters, a sleep ticket).
     type Episode: Default;
@@ -126,7 +101,7 @@ pub trait IdlePolicy: Default + Send + Sync + 'static {
 
     fn no_work_found<C: IdleContext>(&self, ep: &mut Self::Episode, cx: &C);
 
-    fn shutdown<D: IdleDuties>(&self);
+    fn shutdown(&self);
 
     /// Told the pool's worker count once, when the pool is built.
     fn set_workers(&self, _n: usize) {}

@@ -1,32 +1,28 @@
 //! The standard [`DutyService`]: duties in a [`DutyRegistry`], run by idle
-//! workers and a keeper thread.
+//! workers and a backup runner.
 //!
-//! A duty becomes runnable at the time its last poll (or a request) named.
-//! From then on it is run, cheapest first, by:
+//! A duty becomes runnable at the time its last run (or a request) named,
+//! or, while parties are blocked on it ([`Spec::blocked`]), from its last run
+//! on.  From then on it is run by:
 //!
 //! 1. a worker that loses nothing by it: an idle worker, at the points
 //!    where its idle policy already does something slow (yields its
-//!    thread, or goes to sleep), or a task's `yield_now`; the duties ready
-//!    there run in order of value, the parties blocked on each
-//!    ([`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked) and [`DutyWaitHint::set_num_blocked_hint`]) per
-//!    nanosecond of its measured cost;
-//! 2. the keeper, a thread that runs a ready duty once the parties blocked
-//!    on it, times the time it has been ready, exceed its cost plus the
-//!    keeper's ([`DutyOptions::keeper_cost`]), or, with no one blocked,
-//!    after [`DutyOptions::idle_cap`].  It sleeps until then, except while
-//!    some duty reports parties blocked on it ([`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked)): then it
-//!    stays awake, yielding its CPU, since a sleep's timer is far coarser
-//!    than those delays.
+//!    thread, or goes to sleep), or a task's `yield_now`;
+//! 2. the backup runner, once the parties blocked on it, times the time it
+//!    has been ready, exceed its cost plus what waking the runner costs
+//!    ([`DutyOptions::keeper_cost`]), or, with no one blocked, after
+//!    [`DutyOptions::idle_cap`].  It sleeps until then, however short that
+//!    is: staying awake would take a whole CPU, and on a busy machine a
+//!    thread that yields gets its CPU back only milliseconds later, one
+//!    that sleeps soon after its time.
 //!
-//! A duty that reports [`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked) is ready from its last run on
-//! while that is above 0.
+//! Either runs the ready ones in order of value: the parties blocked on
+//! each per nanosecond of its measured cost.
 //!
-//! A [`SyncWaitingDuty`], whose run may wait, only runs on the keeper:
-//! outside the registry's lock, so the workers keep running the other
-//! duties meanwhile, as soon as it is ready.  An [`AsyncWaitingDuty`]'s
-//! run is a future whose segments run like any other duty's runs, by
-//! whoever finds it ready; while its run is suspended, it is ready only
-//! once its waker fires.
+//! The backup runner is a thread that sleeps in one place (`Sleeper`).
+//! It is a plain thread at first; when a system that serves the registry
+//! gets a background pool (`common::background`), that pool's worker takes
+//! over and the plain thread ends.
 //!
 //! Busy workers never check, and neither does a worker between two tasks
 //! (fork-join code hits the idle loop between tasks): the scheduler's paths
@@ -40,6 +36,22 @@
 //! (one atomic word per duty) keeps one duty's runs from overlapping, and a
 //! drop waits for a run in progress, so a dropped duty never runs again.
 //! A duty that panics runs no more; the others go on.
+//!
+//! # No request is lost
+//!
+//! Three parties, each writing before it reads, with a `SeqCst` fence in
+//! between:
+//!
+//! * the backup runner says it plans (`planned = NEVER`), then looks at the
+//!   duties, then plans its sleep;
+//! * a request lowers the duty's time, then looks whether it runs, and if
+//!   not, whether the runner's plan is later;
+//! * who ran a duty gives up the claim, then reads the duty's time and
+//!   tells the runner.  So a time found missing because the duty ran, or
+//!   asked for meanwhile, is told to the runner afterwards.  Unless there
+//!   was a request, the parties [`Spec::blocked`] reports do not count in
+//!   that: the runner sees them when it next looks, within
+//!   [`DutyOptions::idle_cap`].
 //!
 //! Times inside are nanoseconds since the first use; a [`RegistryClock`]
 //! converts its own times to that scale.
@@ -56,15 +68,15 @@ use std::collections::BinaryHeap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use crate::traits::{AsyncWaitingDuty, Duty, DutyClock, DutyJob, DutyTaskHost, DutyHandleLike, DutyRequesterLike, DutyService, DutyStats, DutyWaitHint, SyncWaitingDuty, TimeOf};
-
-/// "Never" as a time.
-const NEVER: u64 = u64::MAX;
+use crate::resumable::common::idle::futex;
+pub(crate) use crate::traits::component::duty::ns;
+use crate::traits::component::duty::NEVER;
+use crate::traits::{AlarmLike, AlarmRingerLike, Blocked, Duty, DutyClock, DutyHandleLike, DutyRequesterLike, DutyService, DutyStats, Spec, TimeOf};
 
 /// A clock a [`DutyRegistry`] can keep times of: its times convert to and
 /// from the registry's nanoseconds.
@@ -96,236 +108,168 @@ impl RegistryClock for StdClock {
 }
 
 /// A duty's work on the registry's nanoseconds.
-trait Work: Send + Sync {
-    /// One run (or, for a future, one segment of it).  Called only by the
-    /// runner that claimed the duty.
-    fn step(&self, now: u64, cx: &mut Context<'_>) -> Poll<Option<u64>>;
-    fn num_blocked(&self) -> u32;
+trait Work: Send {
+    fn step(&mut self, now: u64) -> Option<u64>;
 }
 
-/// A [`Duty`] or [`SyncWaitingDuty`] on clock `C`.
+/// A [`Duty`] on clock `C`.
 struct RunWork<C, D>(D, PhantomData<fn() -> C>);
 
-impl<C: RegistryClock, D: Duty<Time = C::Time>> Work for RunWork<C, Plain<D>> {
-    fn step(&self, now: u64, _cx: &mut Context<'_>) -> Poll<Option<u64>> {
-        Poll::Ready(self.0.0.run(C::from_ns(now)).map(C::to_ns))
-    }
-
-    #[inline]
-    fn num_blocked(&self) -> u32 {
-        self.0.0.num_blocked()
-    }
-}
-
-impl<C: RegistryClock, D: SyncWaitingDuty<Time = C::Time>> Work for RunWork<C, Waiting<D>> {
-    fn step(&self, now: u64, _cx: &mut Context<'_>) -> Poll<Option<u64>> {
-        Poll::Ready(self.0.0.run(C::from_ns(now)).map(C::to_ns))
-    }
-
-    #[inline]
-    fn num_blocked(&self) -> u32 {
-        self.0.0.num_blocked()
-    }
-}
-
-struct Plain<D>(D);
-struct Waiting<D>(D);
-
-type RunFuture = Pin<Box<dyn Future<Output = Option<u64>> + Send>>;
-
-/// An [`AsyncWaitingDuty`] on clock `C`, with its run in progress.
-struct AsyncWork<C, D> {
-    duty: Arc<D>,
-    fut: UnsafeCell<Option<RunFuture>>,
-    _c: PhantomData<fn() -> C>,
-}
-
-// SAFETY: `fut` is only touched by the runner that claimed the duty.
-unsafe impl<C, D: Send + Sync> Sync for AsyncWork<C, D> {}
-
-impl<C: RegistryClock, D: AsyncWaitingDuty<Time = C::Time>> Work for AsyncWork<C, D> {
-    fn step(&self, now: u64, cx: &mut Context<'_>) -> Poll<Option<u64>> {
-        // SAFETY: the duty is claimed, so never two at once.
-        let slot = unsafe { &mut *self.fut.get() };
-        let fut = slot.get_or_insert_with(|| {
-            let f = Arc::clone(&self.duty).run(C::from_ns(now));
-            Box::pin(async move { f.await.map(C::to_ns) })
-        });
-        let r = fut.as_mut().poll(cx);
-        if r.is_ready() {
-            *slot = None;
-        }
-        r
-    }
-
-    #[inline]
-    fn num_blocked(&self) -> u32 {
-        self.duty.num_blocked()
-    }
-}
-
-/// Wakes an [`AsyncWaitingDuty`]'s run: makes the duty ready now.
-struct DutyWaker(std::sync::Weak<Inner>);
-
-impl std::task::Wake for DutyWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if let Some(i) = self.0.upgrade() {
-            i.request(now_ns());
-        }
+impl<C: RegistryClock, D: Duty<Time = C::Time>> Work for RunWork<C, D> {
+    fn step(&mut self, now: u64) -> Option<u64> {
+        self.0.run(C::from_ns(now)).map(C::to_ns)
     }
 }
 
 /// A runner has claimed the duty: it runs, or is about to.
 const RUNNING: u8 = 1;
-/// Someone planned without the duty because it was [`RUNNING`]: its
-/// runner replans it when it is done.
-const MISSED: u8 = 2;
 /// Dropped, or its run panicked: never runs again.
-const DEAD: u8 = 4;
+const DEAD: u8 = 2;
+/// With [`RUNNING`]: requested meanwhile, which its runner passes on.
+const ASKED: u8 = 4;
 
 struct Inner {
     home: &'static DutyRegistry,
-    work: Box<dyn Work>,
-    /// Whether `work` reports who is blocked on it
-    /// ([`DutyBase::HAS_NUM_BLOCKED`]).
-    pulls: bool,
-    /// Its run may wait ([`SyncWaitingDuty`]): it needs a stack of its own.
-    waits: bool,
-    /// [`RUNNING`], [`MISSED`] and [`DEAD`].
+    /// Touched only by the runner that claimed the duty.
+    work: UnsafeCell<Box<dyn Work>>,
+    /// See [`Spec`].
+    blocked: Option<Arc<dyn Blocked>>,
+    presumed: u32,
+    /// [`RUNNING`], [`DEAD`] and [`ASKED`].
     state: AtomicU8,
-    /// Where its runs get a stack of their own.
-    host: Option<Box<dyn DutyTaskHost>>,
-    /// An [`AsyncWaitingDuty`]'s run is suspended: it becomes runnable
-    /// only when its waker fires (or as requested).
-    pending: AtomicBool,
-    /// The waker of an [`AsyncWaitingDuty`]'s run.
-    waker: Option<Waker>,
     /// When it becomes runnable; `NEVER` if not planned.
     ready: AtomicU64,
-    /// When its last poll ended.
+    /// When its last run ended.
     last: AtomicU64,
-    /// Parties that may be blocked on it once it is due
-    /// ([`DutyWaitHint::set_num_blocked_hint`]).
-    hint: AtomicU32,
-    /// Moving average of a poll's cost, nanoseconds.
+    /// Moving average of a run's cost, nanoseconds.
     cost: AtomicU64,
     keeper_polls: AtomicU64,
     worker_polls: AtomicU64,
 }
 
+// SAFETY: `work` is only touched with the claim held.
+unsafe impl Sync for Inner {}
+
 impl Inner {
-    /// Parties it reports blocked on it ([`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked)).
-    /// If that panics, the duty is dead, as if its run had: the caller may
-    /// hold the registry's lock, or be the keeper.
+    /// Parties it reports blocked on it.  If that panics, the duty is dead,
+    /// as if its run had: the caller may hold the registry's lock.
     fn pulled(&self) -> u32 {
-        if !self.pulls || self.state.load(Ordering::Relaxed) & DEAD != 0 {
+        let Some(b) = &self.blocked else { return 0 };
+        if self.state.load(Ordering::Relaxed) & DEAD != 0 {
             return 0;
         }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work.num_blocked())).unwrap_or_else(|_| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.blocked())).unwrap_or_else(|_| {
             self.state.fetch_or(DEAD, Ordering::Relaxed);
             0
         })
     }
 
-    /// Parties blocked until it runs.
-    fn blocked(&self) -> u64 {
-        u64::from(self.hint.load(Ordering::Relaxed)) + u64::from(self.pulled())
+    /// Parties blocked until it runs, once it is ready.
+    fn num_blocked(&self) -> u64 {
+        u64::from(self.presumed) + u64::from(self.pulled())
     }
 
     /// When it became runnable: as planned, or since its last run while
-    /// it reports parties blocked on it (but a suspended future's run
-    /// waits for its waker).
+    /// it reports parties blocked on it.
     fn ready(&self) -> u64 {
-        let ready = self.ready.load(Ordering::Relaxed);
-        if self.pulled() != 0 && !self.pending.load(Ordering::Relaxed) { ready.min(self.last.load(Ordering::Relaxed)) } else { ready }
+        let ready = self.ready.load(Ordering::Acquire);
+        if self.pulled() != 0 { ready.min(self.last.load(Ordering::Relaxed)) } else { ready }
     }
 
     /// Take the right to run it, unless someone has it or it is dead.
     fn claim(&self) -> bool {
-        let old = self.state.fetch_or(RUNNING, Ordering::AcqRel);
-        if old & (RUNNING | DEAD) == DEAD {
-            self.state.fetch_and(!RUNNING, Ordering::Release);
-        }
-        old & (RUNNING | DEAD) == 0
+        self.state.compare_exchange(0, RUNNING, Ordering::AcqRel, Ordering::Relaxed).is_ok()
     }
 
-    /// Give the claim back.  The next plan is worked out before: once the
-    /// claim is gone, the duty may be dropped, and none of its code runs
-    /// after that.
+    /// Give the claim back, then tell the others its next time (see the
+    /// module doc).
+    ///
+    /// The parties [`blocked`](Self::blocked) reports do not count in what
+    /// the backup runner is told, unless someone made a request: the
+    /// runner sees them when it next looks, as when they appear.  Workers
+    /// that wait run the duty again and again, and would wake it each time
+    /// (a transport's progress on Linux: 10 times the context switches,
+    /// 28 % more time).
     fn release(&self) {
-        let mut missed = false;
-        loop {
-            let ready = self.ready();
-            let due = if !missed { NEVER } else if self.waits { ready } else { self.due_time() };
-            match self.state.compare_exchange(RUNNING, 0, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    self.home.lower_half_due(ready);
-                    self.home.wake_keeper_by(due);
-                    return;
-                }
-                Err(s) if s & DEAD != 0 => {
-                    self.state.fetch_and(!(RUNNING | MISSED), Ordering::Release);
-                    return;
-                }
-                // Someone planned without it: with what they left, again.
-                Err(_) => {
-                    missed = true;
-                    self.state.fetch_and(!MISSED, Ordering::AcqRel);
-                }
+        let old = self.state.fetch_and(!(RUNNING | ASKED), Ordering::AcqRel);
+        if old & DEAD != 0 {
+            return;
+        }
+        if old & ASKED != 0 {
+            return self.replan();
+        }
+        fence(Ordering::SeqCst);
+        self.home.lower_half_due(self.ready());
+        // As the run named it, if it did: `ready` may be a little earlier
+        // than what the runner planned with, and wake it for that.
+        let ready = match self.ready.load(Ordering::Acquire) {
+            NEVER => self.ready(),
+            t => t,
+        };
+        self.home.wake_runner_by(self.due_after(ready, u64::from(self.presumed)));
+    }
+
+    /// Its time may be earlier than planned: tell idle workers and the
+    /// backup runner.  Called after the change.
+    fn replan(&self) {
+        fence(Ordering::SeqCst);
+        let mut s = self.state.load(Ordering::Acquire);
+        while s != 0 {
+            if s & DEAD != 0 {
+                return;
+            }
+            // Its runner will do this when it is done.
+            match self.state.compare_exchange_weak(s, s | ASKED, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(now) => s = now,
             }
         }
+        self.home.lower_half_due(self.ready());
+        self.home.wake_runner_by(self.due());
     }
 
-    /// For someone who plans: whether to leave it out.  If it is claimed,
-    /// its runner is told to replan it, so whatever was requested before
-    /// this call is seen by us or by the runner.
+    /// Whether it cannot start now.
     fn left_out(&self) -> bool {
-        let mut s = self.state.load(Ordering::Acquire);
-        if s & RUNNING != 0 {
-            s = self.state.fetch_or(MISSED, Ordering::AcqRel);
-        }
-        s & (RUNNING | DEAD) != 0
+        self.state.load(Ordering::Acquire) != 0
     }
 
-    /// [`due_time`](Self::due_time), or `NEVER` if it cannot start now.
+    /// When the backup runner should run it: once the blocked parties' lost
+    /// time since it became ready exceeds the run's and the runner's cost.
     fn due(&self) -> u64 {
-        if self.left_out() { NEVER } else { self.due_time() }
+        self.due_after(self.ready(), self.num_blocked())
     }
 
-    /// When the keeper should run it: once the blocked parties' lost time
-    /// since it became ready exceeds the poll's and the keeper's cost.
-    fn due_time(&self) -> u64 {
-        let ready = self.ready();
+    /// The same for a duty ready at `ready` with `blocked` parties.
+    fn due_after(&self, ready: u64, blocked: u64) -> u64 {
         if ready == NEVER {
             return NEVER;
         }
         let o = self.home.options();
-        let delay = match self.blocked() {
+        let delay = match blocked {
             0 => ns(o.idle_cap),
             w => (self.cost.load(Ordering::Relaxed) + ns(o.keeper_cost)) / w,
         };
         ready.saturating_add(delay)
     }
 
-    /// When a worker that loses nothing by it may run it.
-    fn half_due(&self) -> u64 {
-        if self.left_out() { NEVER } else { self.ready() }
+    /// A run took `c` nanoseconds: move the average.  Only the claim's
+    /// holder calls this.
+    fn count_cost(&self, c: u64) {
+        let n = self.home.options().cost_window.max(1) as u64;
+        let avg = self.cost.load(Ordering::Relaxed);
+        self.cost.store(if avg == 0 { c.max(1) } else { ((avg * (n - 1) + c) / n).max(1) }, Ordering::Relaxed);
     }
 
-    /// Blocked parties per nanosecond of cost, scaled: the order idle
-    /// workers run ready duties in.
+    /// Blocked parties per nanosecond of cost, scaled: the order ready
+    /// duties run in.
     fn value(&self) -> u64 {
-        (self.blocked() << 20) / self.cost.load(Ordering::Relaxed).max(1)
+        (self.num_blocked() << 20) / self.cost.load(Ordering::Relaxed).max(1)
     }
 
     fn request(&self, at: u64) {
         // Release: a run that takes the request sees what led to it.
-        self.ready.fetch_min(at, Ordering::Release);
-        replan(self);
+        self.ready.fetch_min(at, Ordering::AcqRel);
+        self.replan();
     }
 }
 
@@ -338,20 +282,6 @@ pub struct DutyRequester<C = StdClock>(Arc<Inner>, PhantomData<fn() -> C>);
 impl<C> Clone for DutyRequester<C> {
     fn clone(&self) -> Self {
         DutyRequester(Arc::clone(&self.0), PhantomData)
-    }
-}
-
-impl<C: RegistryClock> DutyWaitHint for DutyHandle<C> {
-    fn set_num_blocked_hint(&self, n: u32) {
-        self.0.hint.store(n, Ordering::Relaxed);
-        replan(&self.0);
-    }
-}
-
-impl<C: RegistryClock> DutyWaitHint for DutyRequester<C> {
-    fn set_num_blocked_hint(&self, n: u32) {
-        self.0.hint.store(n, Ordering::Relaxed);
-        replan(&self.0);
     }
 }
 
@@ -391,7 +321,7 @@ impl<C> Drop for DutyHandle<C> {
         let mut reg = home.reg.lock().unwrap();
         reg.retain(|d| !Arc::ptr_eq(d, &self.0));
         home.active.fetch_sub(1, Ordering::Relaxed);
-        if self.0.pulls {
+        if self.0.blocked.is_some() {
             home.pulls.fetch_sub(1, Ordering::Relaxed);
         }
         drop(reg);
@@ -401,20 +331,15 @@ impl<C> Drop for DutyHandle<C> {
         if old & RUNNING == 0 || Frame::runs_here(&self.0) {
             return;
         }
-        // (The run may need this very worker: yield the way its host says.)
+        // (A run never waits, so this is short.)
         while self.0.state.load(Ordering::Acquire) & RUNNING != 0 {
-            match &self.0.host {
-                // (A duty's step must not suspend.)
-                Some(h) if !Frame::any_here() => h.yield_now(),
-                _ => std::thread::yield_now(),
-            }
+            std::thread::yield_now();
         }
     }
 }
 
 /// The duties in the middle of a step on this thread, innermost first
-/// (a step does not suspend, so it stays on its thread; a
-/// [`SyncWaitingDuty`]'s run may, and is not recorded).
+/// (a step does not suspend, so it stays on its thread).
 struct Frame {
     duty: *const Inner,
     outer: *const Frame,
@@ -430,12 +355,6 @@ impl Frame {
     #[inline(never)]
     fn swap(f: *const Frame) -> *const Frame {
         FRAMES.replace(f)
-    }
-
-    /// Whether the caller is in some duty's step.
-    #[inline(never)]
-    fn any_here() -> bool {
-        !FRAMES.get().is_null()
     }
 
     #[inline(never)]
@@ -459,14 +378,21 @@ pub struct DutyOptions {
     /// parks while some duty reports parties blocked on it (see
     /// [`DutyRegistry::wait_spin_ns`]).
     pub wait_spin: Duration,
-    /// Run the keeper at background QoS (macOS; see the keeper).
+    /// Run the plain backup thread at background QoS (macOS; see
+    /// `plain_runner`).
     pub background_keeper: bool,
-    /// What waking the keeper for a poll costs, in the keeper's decision
-    /// when to run a ready duty (see the module doc).
+    /// What waking the backup runner for a run costs, in its decision when
+    /// to run a ready duty (see the module doc).
     pub keeper_cost: Duration,
     /// How long a ready duty that no one is blocked on may wait for a
-    /// worker before the keeper runs it (so that every duty runs).
+    /// worker before the backup runner runs it (so that every duty runs).
     pub idle_cap: Duration,
+    /// How long background tasks run before their thread looks at the
+    /// duties again: of the order of a wake-up.
+    pub background_turn: Duration,
+    /// A duty's cost is the average of its runs, the latest with a weight
+    /// of one over this (at least 1).  The first run counts as the average.
+    pub cost_window: u32,
 }
 
 impl DutyOptions {
@@ -477,6 +403,8 @@ impl DutyOptions {
         background_keeper: false,
         keeper_cost: Duration::from_micros(20),
         idle_cap: Duration::from_millis(1),
+        background_turn: Duration::from_micros(20),
+        cost_window: 8,
     };
 
     /// [`DEFAULT`](Self::DEFAULT), overridden by `CMPTH_WAIT_SPIN_US`,
@@ -501,7 +429,7 @@ impl DutyOptions {
     }
 }
 
-/// A set of duties with one keeper thread, served by the idle workers of
+/// A set of duties with one backup runner, served by the idle workers of
 /// the systems whose [`DutyDomain`] names it.  Make one a `static`, and a
 /// domain that names it:
 ///
@@ -524,26 +452,17 @@ impl DutyOptions {
 /// ```
 pub struct DutyRegistry {
     reg: Mutex<Vec<Arc<Inner>>>,
-    keeper: OnceLock<std::thread::Thread>,
+    /// Where the backup runner sleeps; null until there is one.
+    runner: AtomicPtr<Sleeper>,
+    /// The runner is a background pool's worker (for good).
+    pool_runs: AtomicBool,
     /// Number of registered duties.
     active: AtomicUsize,
-    /// Number of registered duties that report [`DutyBase::num_blocked`](crate::traits::DutyBase::num_blocked).
+    /// Number of registered duties that report who is blocked on them.
     pulls: AtomicUsize,
-    /// Earliest time some duty is half due, as of its last poll (touches
-    /// only make it later; a request lowers it): idle
-    /// workers take the lock only after it.
+    /// Earliest time some duty is half due, as of its last run (a request
+    /// lowers it): idle workers take the lock only after it.
     half_due: AtomicU64,
-    /// When the keeper plans to wake up.
-    planned: AtomicU64,
-    /// A parked worker keeps the duties' due times (but the waiting ones')
-    /// (see [`park_timeout`](Self::park_timeout)) ...
-    timed: AtomicBool,
-    /// ... and wakes up at this time.
-    timed_until: AtomicU64,
-    /// Pools' seats offered to the keeper, earliest first.
-    seats: Mutex<std::collections::VecDeque<Arc<dyn KeeperSeat>>>,
-    /// `seats` is not empty.
-    seat_offered: AtomicBool,
     /// `None`: read from the environment on first use.
     init: Option<DutyOptions>,
     options: OnceLock<DutyOptions>,
@@ -559,15 +478,11 @@ impl DutyRegistry {
     const fn with_init(init: Option<DutyOptions>) -> DutyRegistry {
         DutyRegistry {
             reg: Mutex::new(Vec::new()),
-            keeper: OnceLock::new(),
+            runner: AtomicPtr::new(std::ptr::null_mut()),
+            pool_runs: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             pulls: AtomicUsize::new(0),
             half_due: AtomicU64::new(0),
-            planned: AtomicU64::new(NEVER),
-            timed: AtomicBool::new(false),
-            timed_until: AtomicU64::new(NEVER),
-            seats: Mutex::new(std::collections::VecDeque::new()),
-            seat_offered: AtomicBool::new(false),
             init,
             options: OnceLock::new(),
         }
@@ -585,73 +500,38 @@ impl DutyRegistry {
     }
 
     /// [`DutyService::register`] in this registry, on clock `C`.
-    pub fn register<C: RegistryClock, D: Duty<Time = C::Time>>(&'static self, first: Option<C::Time>, duty: D) -> DutyHandle<C> {
-        let w = RunWork::<C, _>(Plain(duty), PhantomData);
-        DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::Plain), PhantomData)
+    pub fn register<C: RegistryClock, D: Duty<Time = C::Time>>(&'static self, spec: impl Into<Spec<C::Time>>, duty: D) -> DutyHandle<C> {
+        let Spec { first, presumed, blocked } = spec.into();
+        let spec = Spec { first: first.map(C::to_ns), presumed, blocked };
+        DutyHandle(self.register_ns(spec, Box::new(RunWork::<C, _>(duty, PhantomData))), PhantomData)
     }
 
-    /// [`DutyService::register_sync_waiting_in`] in this registry, on
-    /// clock `C`.
-    pub fn register_sync_waiting<C: RegistryClock, D: SyncWaitingDuty<Time = C::Time>>(
-        &'static self,
-        first: Option<C::Time>,
-        duty: D,
-        host: impl DutyTaskHost,
-    ) -> DutyHandle<C> {
-        let w = RunWork::<C, _>(Waiting(duty), PhantomData);
-        let i = self.register_full(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::SyncWaiting, Some(Box::new(host)));
-        DutyHandle(i, PhantomData)
-    }
-
-    /// [`DutyService::register_async_waiting`] in this registry, on clock
-    /// `C`.
-    pub fn register_async_waiting<C: RegistryClock, D: AsyncWaitingDuty<Time = C::Time>>(
-        &'static self,
-        first: Option<C::Time>,
-        duty: D,
-    ) -> DutyHandle<C> {
-        let w = AsyncWork::<C, D> { duty: Arc::new(duty), fut: UnsafeCell::new(None), _c: PhantomData };
-        DutyHandle(self.register_ns(first.map(C::to_ns), Box::new(w), D::HAS_NUM_BLOCKED, Kind::AsyncWaiting), PhantomData)
-    }
-
-    fn register_ns(&'static self, first: Option<u64>, work: Box<dyn Work>, pulls: bool, kind: Kind) -> Arc<Inner> {
-        self.register_full(first, work, pulls, kind, None)
-    }
-
-    fn register_full(
-        &'static self,
-        first: Option<u64>,
-        work: Box<dyn Work>,
-        pulls: bool,
-        kind: Kind,
-        host: Option<Box<dyn DutyTaskHost>>,
-    ) -> Arc<Inner> {
-        let ready = first.unwrap_or(NEVER);
-        let inner = Arc::new_cyclic(|me| Inner {
+    fn register_ns(&'static self, spec: Spec<u64>, work: Box<dyn Work>) -> Arc<Inner> {
+        let inner = Arc::new(Inner {
             home: self,
-            work,
-            pulls,
-            waits: kind == Kind::SyncWaiting,
+            work: UnsafeCell::new(work),
+            blocked: spec.blocked,
+            presumed: spec.presumed,
             state: AtomicU8::new(0),
-            host,
-            pending: AtomicBool::new(false),
-            waker: (kind == Kind::AsyncWaiting).then(|| Waker::from(Arc::new(DutyWaker(me.clone())))),
-            ready: AtomicU64::new(ready),
+            ready: AtomicU64::new(spec.first.unwrap_or(NEVER)),
             last: AtomicU64::new(0),
-            hint: AtomicU32::new(0),
-            cost: AtomicU64::new(1000),
+            cost: AtomicU64::new(0),
             keeper_polls: AtomicU64::new(0),
             worker_polls: AtomicU64::new(0),
         });
-        self.reg.lock().unwrap().push(Arc::clone(&inner));
+        let mut reg = self.reg.lock().unwrap();
+        reg.push(Arc::clone(&inner));
         self.active.fetch_add(1, Ordering::Relaxed);
-        if pulls {
+        if inner.blocked.is_some() {
             self.pulls.fetch_add(1, Ordering::Relaxed);
         }
-        self.keeper.get_or_init(|| {
-            std::thread::Builder::new().name("cmpth-duty-keeper".into()).spawn(move || self.keep()).unwrap().thread().clone()
-        });
-        replan(&inner);
+        if self.runner.load(Ordering::Relaxed).is_null() {
+            let s: &'static Sleeper = Box::leak(Box::default());
+            self.runner.store(s as *const Sleeper as *mut Sleeper, Ordering::Release);
+            std::thread::Builder::new().name("cmpth-duty".into()).spawn(move || self.plain_runner(s)).unwrap();
+        }
+        drop(reg);
+        inner.replan();
         inner
     }
 }
@@ -671,38 +551,28 @@ pub trait DutyDomain: Send + Sync + 'static {
     fn served() -> Option<&'static DutyRegistry> {
         Some(Self::registry())
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Plain,
-    SyncWaiting,
-    AsyncWaiting,
+    /// See [`DutyService::IDLE_POLLS`].
+    const IDLE_POLLS: u32 = crate::traits::component::duty::IDLE_POLLS;
+
+    /// See [`DutyService::TOUCHES_PER_PERIOD`].
+    const TOUCHES_PER_PERIOD: u32 = crate::traits::component::duty::TOUCHES_PER_PERIOD;
 }
 
 impl<D: DutyDomain> DutyService for D {
     type Clock = D::Clock;
     type Handle = DutyHandle<D::Clock>;
     type Sleep = Sleep;
+    type Alarm = Alarm<D::Clock>;
+    const IDLE_POLLS: u32 = <D as DutyDomain>::IDLE_POLLS;
+    const TOUCHES_PER_PERIOD: u32 = <D as DutyDomain>::TOUCHES_PER_PERIOD;
 
-    fn register(first: Option<TimeOf<D>>, duty: impl Duty<Time = TimeOf<D>>) -> DutyHandle<D::Clock> {
-        D::registry().register::<D::Clock, _>(first, duty)
-    }
-
-    fn register_sync_waiting_in(
-        first: Option<TimeOf<D>>,
-        duty: impl SyncWaitingDuty<Time = TimeOf<D>>,
-        host: impl DutyTaskHost,
-    ) -> DutyHandle<D::Clock> {
-        D::registry().register_sync_waiting::<D::Clock, _>(first, duty, host)
-    }
-
-    fn register_async_waiting(first: Option<TimeOf<D>>, duty: impl AsyncWaitingDuty<Time = TimeOf<D>>) -> DutyHandle<D::Clock> {
-        D::registry().register_async_waiting::<D::Clock, _>(first, duty)
+    fn register(spec: impl Into<Spec<TimeOf<D>>>, duty: impl Duty<Time = TimeOf<D>>) -> DutyHandle<D::Clock> {
+        D::registry().register::<D::Clock, _>(spec, duty)
     }
 
     /// The timers are a duty of the process-wide registry, whichever the
-    /// domain: its keeper and the workers that serve it fire them.
+    /// domain: its backup runner and the workers that serve it fire them.
     fn sleep(d: Duration) -> Sleep {
         sleep(d)
     }
@@ -722,8 +592,8 @@ impl DutyDomain for GlobalDuties {
 
 /// Duties go to the process-wide registry, but the workers serve none: for
 /// a pool that must not run anyone's polls (one nested in another that
-/// serves them, or a benchmark).  The keeper and other pools still run
-/// them.
+/// serves them, or a benchmark).  The backup runner and other pools
+/// still run them.
 pub struct NoDuties;
 
 impl DutyDomain for NoDuties {
@@ -750,35 +620,15 @@ pub(crate) fn now_ns() -> u64 {
     epoch().elapsed().as_nanos() as u64
 }
 
-pub(crate) fn ns(d: Duration) -> u64 {
-    d.as_nanos().min(NEVER as u128 - 1) as u64
-}
-
-/// `i` may be due earlier than planned: tell idle workers and the keeper.
-fn replan(i: &Inner) {
-    let r = i.home;
-    r.lower_half_due(i.half_due());
-    // A parked worker's deadline only moves when it wakes: the keeper
-    // covers anything earlier.  Its fence pairs with the keeper's: either
-    // it sees our due time or we see its plan.
-    r.wake_keeper_by(if i.waits { i.half_due() } else { i.due() });
-}
-
 /// Run `d`, claimed by the caller, and plan its next run.  A request made
 /// before the run starts is cleared with the plan: the run satisfies it.
-/// One made during the run stays, and so does a wake of a future's run
-/// during its segment.  If the run panics (the panic hook has reported it),
-/// the duty is dead: its runner may be the keeper or an unrelated task's
-/// worker, so the panic goes no further.
-fn run(d: &Inner, by_keeper: bool) {
+/// One made during the run stays.  If the run panics (the panic hook has
+/// reported it), the duty is dead: its runner may be the backup or an
+/// unrelated task's worker, so the panic goes no further.
+fn run(d: &Inner, backup: bool) {
     d.ready.swap(NEVER, Ordering::AcqRel);
     let t0 = now_ns();
-    let waker = d.waker.as_ref().unwrap_or(Waker::noop());
-    let step = || d.work.step(t0, &mut Context::from_waker(waker));
     let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if d.waits {
-            return step();
-        }
         let mut f = Frame { duty: d, outer: std::ptr::null() };
         f.outer = Frame::swap(&f);
         struct Leave(*const Frame);
@@ -788,165 +638,168 @@ fn run(d: &Inner, by_keeper: bool) {
             }
         }
         let _leave = Leave(f.outer);
-        step()
+        // SAFETY: the caller holds the claim.
+        unsafe { &mut *d.work.get() }.step(t0)
     }));
     let t1 = now_ns();
     let c = t1.saturating_sub(t0);
-    let avg = d.cost.load(Ordering::Relaxed);
-    d.cost.store((avg * 7 + c) / 8, Ordering::Relaxed);
+    d.count_cost(c);
     match step {
-        Ok(Poll::Ready(next)) => {
-            d.pending.store(false, Ordering::Relaxed);
+        Ok(next) => {
             d.last.store(t1, Ordering::Relaxed);
             if let Some(t) = next {
-                d.ready.fetch_min(t, Ordering::Relaxed);
+                d.ready.fetch_min(t, Ordering::AcqRel);
             }
         }
-        Ok(Poll::Pending) => d.pending.store(true, Ordering::Relaxed),
         Err(_) => {
             d.state.fetch_or(DEAD, Ordering::Relaxed);
         }
     }
-    let c = if by_keeper { &d.keeper_polls } else { &d.worker_polls };
+    let c = if backup { &d.keeper_polls } else { &d.worker_polls };
     c.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Claim `d`, which was ready a moment ago, and run it if it still is
-/// (another runner may have been faster).
-fn run_ready(d: &Inner, by_keeper: bool) {
-    if !d.claim() {
-        return;
+/// Run `ready`, found ready a moment ago, most valuable first.
+fn run_all(ready: &mut [Arc<Inner>], backup: bool) {
+    if ready.len() > 1 {
+        ready.sort_by_cached_key(|d| Reverse(d.value()));
     }
-    let ready = if by_keeper { d.due_time() } else { d.ready() };
-    if now_ns() >= ready {
-        run(d, by_keeper);
+    for d in ready {
+        // Another runner may have been faster.
+        if !d.claim() {
+            continue;
+        }
+        if now_ns() >= if backup { d.due() } else { d.ready() } {
+            run(d, backup);
+        }
+        d.release();
     }
-    d.release();
 }
 
-/// Claim the waiting duty `d` and start a run of it: as a task of the
-/// pool the calling thread works for (a worker, or the keeper in its
-/// seat), else, if `may_block`, on a stack of its own on this thread
-/// until it ends.  If the pool does not take it, the duty stays ready, from
-/// `retry` on.
-fn start_ready(d: &Arc<Inner>, by_keeper: bool, may_block: bool, retry: impl Fn(u64) -> u64) {
-    if !d.claim() {
-        return;
-    }
-    if now_ns() < d.ready() {
-        return d.release();
-    }
-    let host = d.host.as_deref().expect("a waiting duty has a host");
-    let d2 = Arc::clone(d);
-    let job: DutyJob = Box::new(move || {
-        run(&d2, by_keeper);
-        d2.release();
-    });
-    let job = match host.start(job) {
-        Ok(()) => return,
-        Err(job) if may_block => match host.run_blocking(job) {
-            Ok(()) => return,
-            Err(job) => job,
-        },
-        Err(job) => job,
-    };
-    drop(job);
-    let ready = d.ready.swap(NEVER, Ordering::AcqRel);
-    d.ready.fetch_min(retry(ready), Ordering::Release);
-    d.release();
+/// The one place a thread that is the backup for something sleeps.
+pub(crate) struct Sleeper {
+    /// When it plans to wake up; `NEVER` also while it works out the plan.
+    planned: AtomicU64,
+    /// Bumped by whoever wakes it.  (A word of its own to wait on, not a
+    /// thread's `park`: on macOS `park_timeout` sleeps 1.5 times as long as
+    /// asked, a wait on a word 1.3 times.)
+    wakes: AtomicU32,
 }
 
-/// A pool's seat for the keeper: sitting in it, the keeper is a worker of
-/// that pool that runs only its duty tasks (and the registry's duties).
-pub(crate) trait KeeperSeat: Send + Sync {
-    /// On the keeper thread: work in the pool, calling
-    /// [`DutyRegistry::keep_round`] with the seat until the pool closes it.
-    fn sit(&self, reg: &'static DutyRegistry);
+impl Default for Sleeper {
+    fn default() -> Self {
+        Sleeper { planned: AtomicU64::new(NEVER), wakes: AtomicU32::new(0) }
+    }
 }
 
-/// What the keeper sees of the seat it sits in.
-pub(crate) trait SeatRound {
-    /// Since when the pool's duty queue has tasks (`NEVER`: since its last
-    /// run of them).
-    fn tasks_ready_at(&self) -> u64;
-    /// Run the pool's duty tasks until its duty queue is empty.
-    fn run_tasks(&self);
+impl Sleeper {
+    /// Make it look at the latest at `at`.  The caller has published what
+    /// there is to see.
+    pub(crate) fn wake_by(&self, at: u64) {
+        // Pairs with the one in `round`: either it sees what we published,
+        // or we see its plan.
+        fence(Ordering::SeqCst);
+        // (Its plan is lowered too: awake, it only looks at that.)
+        if at < self.planned.load(Ordering::Relaxed) && at < self.planned.fetch_min(at, Ordering::Relaxed) {
+            self.wakes.fetch_add(1, Ordering::Release);
+            futex::wake(&self.wakes, false);
+        }
+    }
+
+    /// One round: run `tasks` (for a bounded time; whether some may be
+    /// left), then the due duties of `reg` if this is its backup runner,
+    /// then sleep until there is something to do.
+    pub(crate) fn round(&self, reg: Option<&'static DutyRegistry>, tasks: impl FnOnce() -> bool) {
+        // Read first: whoever lowers the plan from here on changes it.
+        let wakes = self.wakes.load(Ordering::Acquire);
+        self.planned.store(NEVER, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        let more = tasks();
+        let mut ready = Vec::new();
+        let mut next = NEVER;
+        if let Some(reg) = reg.filter(|r| r.is_runner(self)) {
+            let list = reg.reg.lock().unwrap();
+            let now = now_ns();
+            for d in list.iter() {
+                if d.left_out() {
+                    // Runs now, and has no next time yet.  Planned as if
+                    // ready now, so that its runner need not wake us.
+                    if d.state.load(Ordering::Relaxed) & DEAD == 0 {
+                        next = next.min(now.saturating_add(ns(reg.options().idle_cap)));
+                    }
+                    continue;
+                }
+                let due = d.due();
+                if now >= due {
+                    ready.push(Arc::clone(d));
+                } else {
+                    next = next.min(due);
+                }
+            }
+        }
+        let busy = more || !ready.is_empty();
+        // Something came up while we planned: plan again.
+        let again = self.planned.swap(if busy { 0 } else { next }, Ordering::AcqRel) != NEVER;
+        run_all(&mut ready, true);
+        if busy || again {
+            return;
+        }
+        if next == NEVER {
+            // (After a `wake_by` since the plan this returns at once.)
+            futex::wait(&self.wakes, wakes);
+        } else {
+            futex::wait_timeout(&self.wakes, wakes, Duration::from_nanos(next.saturating_sub(now_ns())));
+        }
+    }
 }
 
 impl DutyRegistry {
-    /// Work out `half_due` anew: raise it first ([`reset_half_due`]), then
-    /// look at the duties and lower it.
-    ///
-    /// [`reset_half_due`]: Self::reset_half_due
-    fn update_half_due(&self, duties: &[Arc<Inner>]) {
-        self.reset_half_due();
-        self.lower_half_due(duties.iter().map(|d| d.half_due()).min().unwrap_or(NEVER));
-    }
-
     /// Before looking at the duties to work out `half_due`: a lowering this
     /// overwrites is one whose cause (a request) the caller then sees; a
     /// later one stays.
     fn reset_half_due(&self) {
         self.half_due.swap(NEVER, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
     }
 
     fn lower_half_due(&self, to: u64) {
         self.half_due.fetch_min(to, Ordering::Release);
     }
 
-    /// Offer the keeper a seat in a pool.  It sits in one at a time: in
-    /// the earliest offered of the pools still open, once it left the one
-    /// it sits in.
-    pub(crate) fn offer_seat(&self, s: Arc<dyn KeeperSeat>) {
-        let mut g = self.seats.lock().unwrap();
-        g.push_back(s);
-        self.seat_offered.store(true, Ordering::Release);
-        drop(g);
-        self.wake_keeper();
+    fn is_runner(&self, s: &Sleeper) -> bool {
+        std::ptr::eq(self.runner.load(Ordering::Acquire), s)
     }
 
-    /// Take back an offered seat; false if the keeper took it already.
-    pub(crate) fn withdraw_seat(&self, s: *const ()) -> bool {
-        let mut g = self.seats.lock().unwrap();
-        let Some(i) = g.iter().position(|x| std::ptr::eq(Arc::as_ptr(x) as *const (), s)) else { return false };
-        g.remove(i);
-        self.seat_offered.store(!g.is_empty(), Ordering::Relaxed);
-        true
-    }
-
-    fn take_seat(&self) -> Option<Arc<dyn KeeperSeat>> {
-        if !self.seat_offered.load(Ordering::Acquire) {
-            return None;
-        }
-        let mut g = self.seats.lock().unwrap();
-        let s = g.pop_front();
-        self.seat_offered.store(!g.is_empty(), Ordering::Relaxed);
-        s
-    }
-
-    /// Wake the keeper (to look at its seat, or at a new due time).
-    pub(crate) fn wake_keeper(&self) {
-        if let Some(k) = self.keeper.get() {
-            k.unpark();
+    fn wake_runner_by(&self, at: u64) {
+        // Pairs with `take_over`: either the new runner's first look sees
+        // what the caller published, or we see the new runner.
+        fence(Ordering::SeqCst);
+        // SAFETY: sleepers live forever.
+        if let Some(s) = unsafe { self.runner.load(Ordering::Acquire).as_ref() } {
+            s.wake_by(at);
         }
     }
 
-    /// Wake the keeper if it plans to look later than `at`.  Its plan is
-    /// lowered too: awake, it only looks at that.
-    pub(crate) fn wake_keeper_by(&self, at: u64) {
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if at < self.planned.load(Ordering::Relaxed) {
-            self.planned.fetch_min(at, Ordering::Relaxed);
-            if let Some(k) = self.keeper.get() {
-                k.unpark();
-            }
+    /// Make `s`, of a thread that lives forever, the backup runner unless
+    /// another such thread is.
+    pub(crate) fn take_over(&self, s: &'static Sleeper) {
+        let _g = self.reg.lock().unwrap();
+        let old = self.runner.load(Ordering::Relaxed);
+        if self.pool_runs.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: as above.
+        let old = unsafe { old.as_ref() };
+        self.runner.store(s as *const Sleeper as *mut Sleeper, Ordering::SeqCst);
+        if let Some(old) = old {
+            old.wake_by(0);
         }
     }
 
-    /// The keeper thread.
-    fn keep(&'static self) {
-        // `background_keeper` (`CMPTH_DUTY_QOS=background`) runs the keeper
-        // at background QoS.  macOS then coalesces its timers: a 20 us
+    /// The backup runner while no background pool serves this registry.
+    fn plain_runner(&'static self, s: &'static Sleeper) {
+        // `background_keeper` (`CMPTH_DUTY_QOS=background`) runs it at
+        // background QoS.  macOS then coalesces its timers: a 20 us
         // period becomes polls milliseconds apart (100 ms: 11 polls instead
         // of about 400), so the period no longer means what it says.
         // Measured with a transport's progress as the duty (4 processes,
@@ -958,115 +811,9 @@ impl DutyRegistry {
         if self.options().background_keeper {
             sys::background();
         }
-        loop {
-            match self.take_seat() {
-                Some(seat) => seat.sit(self),
-                None => self.keep_round(None),
-            }
-        }
-    }
-
-    /// One round of the keeper: run what is due, then wait for what is
-    /// next.  `seat`: the pool it sits in, whose duty tasks it runs once
-    /// they waited the keeper's cost (idle workers of the pool take them
-    /// at once).  Returns early when a seat is offered.
-    pub(crate) fn keep_round(&'static self, seat: Option<&dyn SeatRound>) {
-        // Until the plan below is stored, any replan unparks us.  The
-        // fence pairs with `replan`'s: either it sees this or we see the
-        // due time it stored.
-        self.planned.store(NEVER, Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        let mut plain = Vec::new();
-        let mut waiting = Vec::new();
-        let mut tasks = false;
-        let (next, pulled, again) = {
-            let reg = self.reg.lock().unwrap();
-            let now = now_ns();
-            // Due times of the duties only the keeper runs, and of the
-            // others, which a timed parked worker may cover.
-            let (mut mine, mut any, mut pulled) = (NEVER, NEVER, false);
-            for d in reg.iter() {
-                if d.waits {
-                    let ready = d.half_due();
-                    if now >= ready {
-                        waiting.push(Arc::clone(d));
-                    } else {
-                        mine = mine.min(ready);
-                    }
-                    continue;
-                }
-                let due = d.due();
-                if now >= due {
-                    plain.push(Arc::clone(d));
-                    continue;
-                }
-                // (One that runs now: its runner tells us the next time.)
-                pulled |= due != NEVER && d.pulled() != 0;
-                any = any.min(due);
-            }
-            self.update_half_due(&reg);
-            if let Some(s) = seat {
-                let t = s.tasks_ready_at();
-                if t != NEVER {
-                    let due = t.saturating_add(ns(self.options().keeper_cost));
-                    if now >= due {
-                        tasks = true;
-                    } else {
-                        mine = mine.min(due);
-                    }
-                }
-            }
-            let until = self.timed_until.load(Ordering::Relaxed);
-            if self.timed.load(Ordering::Acquire) && any >= until && until != NEVER {
-                // Covered: look again only if the worker fails to renew.
-                any = until.saturating_add(TIMED_SLACK);
-            }
-            let busy = tasks || !plain.is_empty() || !waiting.is_empty();
-            let next = if busy { 0 } else { mine.min(any) };
-            // Something came up while we planned: plan again.
-            let again = self.planned.swap(next, Ordering::Relaxed) != NEVER;
-            (next, pulled, again)
-        };
-        // Without the lock.  The next round plans again.
-        for d in &plain {
-            run_ready(d, true);
-        }
-        if !waiting.is_empty() || tasks {
-            for d in &waiting {
-                // Not taken: the keeper sits in a pool of the duty's
-                // system that no longer takes duty tasks (it shuts down,
-                // and the keeper leaves it soon).  Try again a little
-                // later.
-                start_ready(d, true, true, |_| now_ns().saturating_add(SEAT_RETRY));
-            }
-            // In a seat, the runs just started are duty tasks of its pool:
-            // run them (and any others waiting) now.
-            if let Some(s) = seat {
-                s.run_tasks();
-            }
-            return;
-        }
-        if !plain.is_empty() || again {
-            return;
-        }
-        if seat.is_none() && self.seat_offered.load(Ordering::Relaxed) {
-            return;
-        }
-        if pulled && next.saturating_sub(now_ns()) <= KEEPER_SPIN_MAX {
-            // Someone is blocked on a duty, and it is due in less than
-            // a sleep's timer resolves: stay awake, yielding the CPU,
-            // until the plan is due.
-            while now_ns() < self.planned.load(Ordering::Relaxed) {
-                std::thread::yield_now();
-            }
-            return;
-        }
-        // A replan between the store above and the park unparks us
-        // first, and `park` then returns at once.
-        if next == NEVER {
-            std::thread::park();
-        } else {
-            std::thread::park_timeout(Duration::from_nanos(next.saturating_sub(now_ns()).max(1000)));
+        precise_sleeps();
+        while self.is_runner(s) {
+            s.round(Some(self), || false);
         }
     }
 
@@ -1092,12 +839,12 @@ impl DutyRegistry {
             return;
         }
         let Ok(reg) = self.reg.try_lock() else { return };
-        // The ready ones, most valuable first; seldom more than a few.
+        // The ready ones; seldom more than a few.
         let mut ready: Vec<Arc<Inner>> = Vec::new();
         let mut half_due = NEVER;
         self.reset_half_due();
-        for d in reg.iter() {
-            let t = d.half_due();
+        for d in reg.iter().filter(|d| !d.left_out()) {
+            let t = d.ready();
             if now >= t {
                 ready.push(Arc::clone(d));
             } else {
@@ -1106,20 +853,8 @@ impl DutyRegistry {
         }
         // We run the first now; other idle workers may take the rest.
         self.lower_half_due(if ready.len() > 1 { now } else { half_due });
-        if ready.len() > 1 {
-            ready.sort_by_cached_key(|d| std::cmp::Reverse(d.value()));
-        }
         drop(reg);
-        for d in &ready {
-            if d.waits {
-                // Started as a task of this worker's pool, if it takes
-                // duty tasks; it runs when a worker is idle, or the keeper
-                // takes it.
-                start_ready(d, false, false, |ready| ready);
-            } else {
-                run_ready(d, false);
-            }
-        }
+        run_all(&mut ready, false);
     }
 
     /// How long an idle worker searches (running the duties) before it
@@ -1148,184 +883,235 @@ impl DutyRegistry {
         }
         self.reg.try_lock().is_ok_and(|reg| reg.iter().any(|d| d.pulled() != 0))
     }
+}
 
-    /// Called by a worker about to park, `*timed` telling whether it
-    /// already keeps the duties' due times: if no other parked worker
-    /// does, this one does (`*timed` becomes true), and must park at most
-    /// the returned time.  Waking up, it runs the due duties on its way
-    /// back to sleep (the idle hook before it parks) and keeps the role; a
-    /// task they wake runs on it directly.  It gives the role up
-    /// ([`idle_done`](Self::idle_done)) when it finds work.  Meanwhile the
-    /// keeper sleeps.
-    #[inline(never)]
-    pub fn park_timeout(&self, timed: &mut bool) -> Option<Duration> {
-        if self.active.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
-        let Ok(reg) = self.reg.try_lock() else {
-            // The keeper is busy with the registry: a holder keeps its last
-            // wake-up time rather than sleeping without one.
-            if !*timed {
-                return None;
-            }
-            let until = self.timed_until.load(Ordering::Relaxed);
-            return Some(Duration::from_nanos(until.saturating_sub(now_ns()).max(1000)));
+// ---------------------------------------------------------------------------
+// Alarms and timers
+// ---------------------------------------------------------------------------
+
+/// What an [`Alarm`], its ringers and the timers share.
+struct AlarmCell {
+    m: Mutex<CellState>,
+}
+
+struct CellState {
+    /// Rung since the last wait that a ring ended.
+    rung: bool,
+    /// The task that waits.
+    waker: Option<Waker>,
+    /// The time it waits for.
+    at: u64,
+    /// The time of the earliest entry in the timers that stands for this
+    /// cell (others are stale); at most `at` while a task waits.
+    entry: u64,
+}
+
+impl AlarmCell {
+    fn new() -> Arc<Self> {
+        Arc::new(AlarmCell { m: Mutex::new(CellState { rung: false, waker: None, at: NEVER, entry: NEVER }) })
+    }
+
+    fn ring(&self) {
+        let w = {
+            let mut g = self.m.lock().unwrap();
+            g.rung = true;
+            g.waker.take()
         };
-        // One that runs now has no due time yet, but likely has one soon:
-        // look again after the keeper's cost, as for one that just ran.
-        let soon = || now_ns().saturating_add(ns(self.options().keeper_cost));
-        let next = reg
-            .iter()
-            .filter(|d| !d.waits)
-            .map(|d| if d.state.load(Ordering::Relaxed) & RUNNING != 0 { soon() } else { d.due() })
-            .min()
-            .unwrap_or(NEVER);
-        drop(reg);
-        if next == NEVER {
-            if *timed {
-                self.idle_done(timed);
-            }
-            return None;
+        if let Some(w) = w {
+            w.wake();
         }
-        if !*timed {
-            // Taken, unless its holder stopped renewing it (a worker that
-            // exited holding it never found work to give it up).
-            let until = self.timed_until.load(Ordering::Relaxed);
-            if self.timed.swap(true, Ordering::AcqRel) && (until == NEVER || now_ns() < until.saturating_add(TIMED_SLACK)) {
-                return None;
-            }
-            *timed = true;
-        } else {
-            self.timed.store(true, Ordering::Release);
-        }
-        self.timed_until.store(next, Ordering::Relaxed);
-        Some(Duration::from_nanos(next.saturating_sub(now_ns()).max(1000)))
     }
 
-    /// A worker that kept the due times found work (see
-    /// [`park_timeout`](Self::park_timeout)).
-    #[cold]
-    pub fn idle_done(&self, timed: &mut bool) {
-        *timed = false;
-        self.release_timed();
+    /// One poll of a wait until `at` or a ring.
+    fn poll(self: &Arc<Self>, at: u64, cx: &mut Context<'_>) -> Poll<()> {
+        let mut g = self.m.lock().unwrap();
+        let rung = std::mem::take(&mut g.rung);
+        if rung || (at != NEVER && now_ns() >= at) {
+            g.waker = None;
+            g.at = NEVER;
+            return Poll::Ready(());
+        }
+        if !g.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            g.waker = Some(cx.waker().clone());
+        }
+        g.at = at;
+        let new_entry = at < g.entry;
+        if new_entry {
+            g.entry = at;
+        }
+        drop(g);
+        if new_entry {
+            timers().push(at, Arc::clone(self));
+        }
+        Poll::Pending
     }
 
-    /// A pool shuts down: its workers exit without finding work, so one may
-    /// hold the role.  If another pool's worker holds it, it takes it back
-    /// when it next renews.
-    pub fn release_timed(&self) {
-        self.timed_until.store(NEVER, Ordering::Relaxed);
-        self.timed.store(false, Ordering::Release);
-        if let Some(k) = self.keeper.get() {
-            k.unpark();
-        }
+    /// The task stopped waiting: never wake it (its waker may outlive it).
+    fn leave(&self) {
+        let mut g = self.m.lock().unwrap();
+        g.waker = None;
+        g.at = NEVER;
     }
 }
 
-/// How long past a timed worker's wake-up time the keeper still trusts it
-/// (it may have found work, or exited, without saying so yet).
-const TIMED_SLACK: u64 = 1_000_000;
+struct TimerEntry(u64, Arc<AlarmCell>);
 
-/// How soon the keeper in a seat retries a waiting duty its pool did not
-/// take (it is shutting down).
-const SEAT_RETRY: u64 = 100_000;
-
-/// The keeper stays awake for a duty someone is blocked on if it is due
-/// within this time (longer delays are left to a sleep's timer).
-const KEEPER_SPIN_MAX: u64 = 1_000_000;
-
-// ---------------------------------------------------------------------------
-// Timers
-// ---------------------------------------------------------------------------
-
-struct TimerSlot {
-    fired: AtomicBool,
-    waker: Mutex<Option<Waker>>,
+impl PartialEq for TimerEntry {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl Eq for TimerEntry {}
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for TimerEntry {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&o.0)
+    }
 }
 
-#[derive(Default)]
-struct TimerQueue {
-    heap: BinaryHeap<Reverse<(u64, u64)>>,
-    slots: std::collections::HashMap<u64, Arc<TimerSlot>>,
-}
-
+/// Every alarm's time, in one heap behind one duty.
 struct Timers {
-    q: Mutex<TimerQueue>,
-    seq: AtomicU64,
-    duty: OnceLock<Arc<Inner>>,
+    heap: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
+    duty: Arc<Inner>,
 }
 
 static TIMERS: OnceLock<Timers> = OnceLock::new();
 
+/// (Its duty is never dropped: the timers live as long as the process.)
 fn timers() -> &'static Timers {
-    let t = TIMERS.get_or_init(|| Timers {
-        q: Mutex::new(TimerQueue::default()),
-        seq: AtomicU64::new(0),
-        duty: OnceLock::new(),
-    });
-    // Never dropped: the timers live as long as the process.
-    // A sleeper is blocked on every timer.
-    t.duty.get_or_init(|| {
-        let d = DutyRegistry::global().register_ns(None, Box::new(TimerWork), false, Kind::Plain);
-        d.hint.store(1, Ordering::Relaxed);
-        d
-    });
-    t
+    TIMERS.get_or_init(|| Timers {
+        heap: Mutex::new(BinaryHeap::new()),
+        // A task waits for every timer.
+        duty: DutyRegistry::global().register_ns(Spec { first: None, presumed: 1, blocked: None }, Box::new(TimerWork)),
+    })
 }
 
-/// The timer duty, on the registry's nanoseconds.
 struct TimerWork;
 
 impl Work for TimerWork {
-    fn step(&self, now: u64, _cx: &mut Context<'_>) -> Poll<Option<u64>> {
-        Poll::Ready(fire_timers(now))
-    }
-
-    fn num_blocked(&self) -> u32 {
-        0
+    fn step(&mut self, now: u64) -> Option<u64> {
+        TIMERS.get().and_then(|t| t.fire(now))
     }
 }
 
-/// The timer duty's run: wake every sleeper whose time has come; the next
-/// run is the earliest time left.
-fn fire_timers(now: u64) -> Option<u64> {
-    let t = TIMERS.get().unwrap();
-    let mut woken = Vec::new();
-    let next;
-    {
-        let mut q = t.q.lock().unwrap();
-        while let Some(&Reverse((at, id))) = q.heap.peek() {
-            if at > now {
-                break;
-            }
-            q.heap.pop();
-            if let Some(s) = q.slots.remove(&id) {
-                s.fired.store(true, Ordering::Release);
-                if let Some(w) = s.waker.lock().unwrap().take() {
-                    woken.push(w);
-                }
+impl Timers {
+    fn push(&self, at: u64, c: Arc<AlarmCell>) {
+        let first = {
+            let mut h = self.heap.lock().unwrap();
+            let first = h.peek().is_none_or(|e| at < e.0.0);
+            h.push(Reverse(TimerEntry(at, c)));
+            first
+        };
+        // (Otherwise the duty is planned for an earlier entry, and plans
+        // for this one from there.)
+        if first {
+            self.duty.request(at);
+        }
+    }
+
+    /// Wake whoever waits for a time up to `now`; the earliest time left.
+    fn fire(&self, now: u64) -> Option<u64> {
+        let mut due = Vec::new();
+        {
+            let mut h = self.heap.lock().unwrap();
+            while h.peek().is_some_and(|e| e.0.0 <= now) {
+                due.push(h.pop().unwrap().0);
             }
         }
-        next = q.heap.peek().map(|&Reverse((at, _))| at);
+        let mut again = Vec::new();
+        for TimerEntry(t, c) in due {
+            let mut g = c.m.lock().unwrap();
+            if g.entry != t {
+                continue;
+            }
+            g.entry = NEVER;
+            if g.at <= now {
+                g.at = NEVER;
+                let w = g.waker.take();
+                drop(g);
+                if let Some(w) = w {
+                    w.wake();
+                }
+            } else if g.at != NEVER {
+                // It waits for a later time since.
+                let at = g.at;
+                g.entry = at;
+                drop(g);
+                again.push(Reverse(TimerEntry(at, c)));
+            }
+        }
+        let mut h = self.heap.lock().unwrap();
+        h.extend(again);
+        h.peek().map(|e| e.0.0)
     }
-    for w in woken {
-        w.wake();
-    }
-    next
 }
 
-/// A future that resolves at a given time (see [`DutyService::sleep`]).
+/// The [`AlarmLike`] of every [`DutyDomain`], on clock `C`.
+pub struct Alarm<C = StdClock>(Arc<AlarmCell>, PhantomData<fn() -> C>);
+
+/// Rings an [`Alarm`].
+#[derive(Clone)]
+pub struct AlarmRinger(Arc<AlarmCell>);
+
+impl AlarmRingerLike for AlarmRinger {
+    #[inline]
+    fn ring(&self) {
+        self.0.ring();
+    }
+}
+
+impl<C: RegistryClock> AlarmLike for Alarm<C> {
+    type Time = C::Time;
+    type Ringer = AlarmRinger;
+
+    fn new() -> Self {
+        Alarm(AlarmCell::new(), PhantomData)
+    }
+
+    fn wait(&mut self, at: Option<C::Time>) -> impl Future<Output = ()> + Send + '_ {
+        AlarmWait { cell: &self.0, at: at.map_or(NEVER, C::to_ns) }
+    }
+
+    fn ringer(&self) -> AlarmRinger {
+        AlarmRinger(Arc::clone(&self.0))
+    }
+}
+
+struct AlarmWait<'a> {
+    cell: &'a Arc<AlarmCell>,
+    at: u64,
+}
+
+impl Future for AlarmWait<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.cell.poll(self.at, cx)
+    }
+}
+
+impl Drop for AlarmWait<'_> {
+    fn drop(&mut self) {
+        self.cell.leave();
+    }
+}
+
+/// A future that resolves at a given time (see [`DutyService::sleep`]): an
+/// alarm nobody rings.
 pub struct Sleep {
     at: u64,
-    slot: Option<(u64, Arc<TimerSlot>)>,
+    cell: Option<Arc<AlarmCell>>,
 }
 
 /// Sleep for `d`: on a ULT (through `block_on`) or in a stackless task,
 /// the task suspends and its worker may run others or park; an idle worker
-/// or the keeper wakes it.  Precision is the keeper's (tens of
-/// microseconds), not better.
+/// or the backup runner wakes it.  Precision is tens of microseconds.
 fn sleep(d: Duration) -> Sleep {
-    Sleep { at: now_ns().saturating_add(ns(d)), slot: None }
+    Sleep { at: now_ns().saturating_add(ns(d)), cell: None }
 }
 
 impl Future for Sleep {
@@ -1333,45 +1119,14 @@ impl Future for Sleep {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        match &this.slot {
-            None => {
-                if now_ns() >= this.at {
-                    return Poll::Ready(());
-                }
-                let t = timers();
-                let id = t.seq.fetch_add(1, Ordering::Relaxed);
-                let slot = Arc::new(TimerSlot { fired: AtomicBool::new(false), waker: Mutex::new(Some(cx.waker().clone())) });
-                {
-                    let mut q = t.q.lock().unwrap();
-                    q.slots.insert(id, Arc::clone(&slot));
-                    q.heap.push(Reverse((this.at, id)));
-                }
-                // After the push: a poll that starts later sees the entry.
-                t.duty.get().unwrap().request(this.at);
-                this.slot = Some((id, slot));
-                Poll::Pending
-            }
-            Some((_, slot)) => {
-                if slot.fired.load(Ordering::Acquire) {
-                    return Poll::Ready(());
-                }
-                *slot.waker.lock().unwrap() = Some(cx.waker().clone());
-                if slot.fired.load(Ordering::Acquire) {
-                    return Poll::Ready(());
-                }
-                Poll::Pending
-            }
-        }
+        this.cell.get_or_insert_with(AlarmCell::new).poll(this.at, cx)
     }
 }
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        if let Some((id, slot)) = self.slot.take() {
-            // Never wake a task that stopped waiting: its waker may outlive
-            // the task.  The heap entry fires harmlessly later.
-            slot.waker.lock().unwrap().take();
-            TIMERS.get().unwrap().q.lock().unwrap().slots.remove(&id);
+        if let Some(c) = &self.cell {
+            c.leave();
         }
     }
 }
@@ -1391,4 +1146,14 @@ mod sys {
 #[cfg(not(target_os = "macos"))]
 mod sys {
     pub(super) fn background() {}
+}
+
+/// Let the calling thread's timed sleeps end as close to their time as the
+/// OS can.  Linux adds up to 50 us otherwise, more than most delays here.
+pub(crate) fn precise_sleeps() {
+    // In nanoseconds; 0 would mean the default.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong)
+    };
 }

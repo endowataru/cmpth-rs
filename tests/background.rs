@@ -1,16 +1,21 @@
 //! Background tasks proceed whatever the program's tasks do, without any
-//! pool too, and work with the program's tasks: locks, wakes, joins.
+//! pool too, and work with the program's tasks: locks, wakes, joins.  An
+//! alarm tells them, and any other task, when to go on.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
-use std::sync::Arc;
-use std::task::Poll;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cmpth::traits::{StackfulMutex, StackfulSyncSystem, StacklessTaskSystem};
 use cmpth::{
-    BlockOnSystem, DefaultDualTaskSystem, DefaultStackfulOnlyTaskSystem, DefaultStacklessOnlyTaskSystem, JoinHandleLike, OsSystem,
-    ParkDualTaskSystem, SpawnableStackfulTaskSystem, StackfulBackgroundSystem, StackfulBuilder, StackfulInitSystem, StacklessBackgroundSystem,
+    duty_fn, AlarmLike, AlarmRingerLike, BlockOnSystem, DefaultDualTaskSystem, DefaultStackfulOnlyTaskSystem, DefaultStacklessOnlyTaskSystem,
+    DutyClock, DutyService, DutySystem, DutyTimeOf, JoinHandleLike, OsSystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem,
+    StackfulBackgroundSystem, StackfulBuilder, StackfulInitSystem, StacklessBackgroundSystem,
 };
+
+fn now<S: DutySystem>() -> DutyTimeOf<S> {
+    <<S::Duties as DutyService>::Clock as DutyClock>::now()
+}
 
 const US: fn(u64) -> Duration = Duration::from_micros;
 
@@ -24,19 +29,6 @@ fn until(what: &str, ok: impl Fn() -> bool) {
         }
         std::thread::sleep(US(100));
     }
-}
-
-/// A stackless yield, for any system (the generic one's future is not
-/// known to be `Send`).
-fn give_way() -> impl Future<Output = ()> + Send {
-    let mut woken = false;
-    std::future::poll_fn(move |cx| {
-        if std::mem::replace(&mut woken, true) {
-            return Poll::Ready(());
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
 }
 
 fn compute(stop: &AtomicBool) {
@@ -68,7 +60,7 @@ fn beside_computing_workers<S: StackfulInitSystem + SpawnableStackfulTaskSystem>
 }
 
 /// Four parties, each waiting for the others in every round.
-fn collective<S: StackfulBackgroundSystem>(rounds: u32) {
+fn collective<S: StackfulBackgroundSystem + BlockOnSystem + DutySystem>(rounds: u32) {
     let ep: Arc<Vec<AtomicU32>> = Arc::new((0..4).map(|_| AtomicU32::new(0)).collect());
     for me in 0..4 {
         let ep = ep.clone();
@@ -76,7 +68,7 @@ fn collective<S: StackfulBackgroundSystem>(rounds: u32) {
             for r in 1..=rounds {
                 ep[me].store(r, SeqCst);
                 while ep.iter().any(|e| e.load(SeqCst) < r) {
-                    S::yield_now()
+                    S::block_on(S::sleep(US(100)))
                 }
             }
         }));
@@ -84,7 +76,7 @@ fn collective<S: StackfulBackgroundSystem>(rounds: u32) {
     until("collective", || ep.iter().all(|e| e.load(SeqCst) == rounds));
 }
 
-fn proceeds<S: StackfulBackgroundSystem + StackfulInitSystem>() {
+fn proceeds<S: StackfulBackgroundSystem + BlockOnSystem + DutySystem + StackfulInitSystem>() {
     collective::<S>(20);
     beside_computing_workers::<S>(|| collective::<S>(20));
 }
@@ -110,7 +102,7 @@ fn proceeds_on_os_threads() {
     collective::<OsSystem>(20)
 }
 
-fn stackless<S: StacklessBackgroundSystem>() {
+fn stackless<S: StacklessBackgroundSystem + DutySystem>() {
     let n = Arc::new(AtomicU32::new(0));
     for _ in 0..4 {
         let n = n.clone();
@@ -119,8 +111,9 @@ fn stackless<S: StacklessBackgroundSystem>() {
             for _ in 0..4 {
                 let n = n.clone();
                 hs.push(<S as StacklessTaskSystem>::spawn(move || async move {
+                    let mut a = S::alarm();
                     for _ in 0..50 {
-                        give_way().await;
+                        a.wait(Some(now::<S>() + US(100))).await;
                         n.fetch_add(1, SeqCst);
                     }
                 }).await);
@@ -140,32 +133,47 @@ fn stackless_tasks() {
     beside_computing_workers::<ParkDualTaskSystem>(stackless::<ParkDualTaskSystem>);
 }
 
-/// Both sides take one lock, held across switches, and each waits for the
-/// other's turn: every wake crosses between the two pools.
+/// A duty looks and rings; the task it rings takes a lock that a task of
+/// the program holds across a wait.
 fn lock_hand_over<S>()
 where
-    S: StackfulBackgroundSystem + StackfulInitSystem + StackfulSyncSystem,
+    S: StackfulBackgroundSystem + BlockOnSystem + DutySystem + StackfulInitSystem + StackfulSyncSystem,
     S::Mutex<u32>: Send + Sync + 'static,
 {
     let m: Arc<S::Mutex<u32>> = Arc::new(StackfulMutex::new(0));
-    let take = |m: &S::Mutex<u32>, odd| loop {
-        let mut g = m.lock();
-        S::yield_now();
-        if *g >= 400 {
-            break;
+    let (asked, given) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let mut alarm = S::alarm();
+    let ringer = alarm.ringer();
+    let (m2, a, g) = (m.clone(), asked.clone(), given.clone());
+    drop(S::background(move || {
+        while g.load(SeqCst) < 200 {
+            S::block_on(alarm.wait(None));
+            while a.swap(0, SeqCst) != 0 {
+                *m2.lock() += 1;
+                g.fetch_add(1, SeqCst);
+            }
         }
-        if *g % 2 == odd {
-            *g += 1
+    }));
+    let a = asked.clone();
+    let look = <S as DutySystem>::Duties::register(Some(now::<S>()), duty_fn(move |t| {
+        if a.load(SeqCst) != 0 {
+            ringer.ring()
         }
-        drop(g);
-        S::yield_now()
-    };
-    let m2 = m.clone();
-    let h = S::background(move || take(&m2, 1));
+        Some(t + US(10))
+    }));
     S::builder().workers(2).run(move || {
-        take(&m, 0);
-        JoinHandleLike::join(h)
+        for i in 1..=200 {
+            let g = m.lock();
+            asked.store(1, SeqCst);
+            S::block_on(S::sleep(US(50)));
+            assert_eq!(*g, i - 1);
+            drop(g);
+            while given.load(SeqCst) < i {
+                S::yield_now()
+            }
+        }
     });
+    drop(look);
 }
 
 #[test]
@@ -180,21 +188,21 @@ fn lock_hand_over_with_the_program() {
 fn join_from_the_program() {
     fn go<S>()
     where
-        S: StackfulBackgroundSystem + StacklessBackgroundSystem + BlockOnSystem + StackfulInitSystem,
+        S: StackfulBackgroundSystem + StacklessBackgroundSystem + BlockOnSystem + DutySystem + StackfulInitSystem,
         <S as StacklessTaskSystem>::SpawnHandle<u64>: std::future::Future<Output = u64>,
     {
         S::builder().workers(3).run(|| {
             for i in 0..300u64 {
-                let yields = i % 3 * 4;
+                let wait = US(i % 3 * 40);
                 let f = <S as StackfulBackgroundSystem>::background(move || {
-                    for _ in 0..yields {
-                        <S as SpawnableStackfulTaskSystem>::yield_now()
+                    if !wait.is_zero() {
+                        S::block_on(S::sleep(wait));
                     }
                     vec![i; 3]
                 });
                 let l = <S as StacklessBackgroundSystem>::background(move || async move {
-                    for _ in 0..yields {
-                        give_way().await
+                    if !wait.is_zero() {
+                        S::sleep(wait).await;
                     }
                     i
                 });
@@ -209,7 +217,8 @@ fn join_from_the_program() {
     go::<DefaultDualTaskSystem>();
 }
 
-/// Tasks that keep waking each other do not hold up another.
+/// Tasks that keep waking each other do not hold up the duties, nor
+/// another task.
 #[test]
 fn busy_background_tasks_share() {
     type S = ParkDualTaskSystem;
@@ -227,9 +236,130 @@ fn busy_background_tasks_share() {
             done
         })
         .collect();
+    let n = Arc::new(AtomicU32::new(0));
+    let n2 = n.clone();
+    let duty = <S as DutySystem>::Duties::register(Some(now::<S>()), duty_fn(move |t| {
+        n2.fetch_add(1, SeqCst);
+        Some(t + US(100))
+    }));
+    until("duty beside busy background tasks", || n.load(SeqCst) >= 100);
     collective::<S>(5);
     stop.store(true, SeqCst);
     until("busy tasks end", || hs.iter().all(|h| h.load(SeqCst)));
+    drop(duty);
+}
+
+/// A ring ends a wait, at once and once; one that comes first is kept; a
+/// time alone never comes early; a wait given up leaves nothing behind.
+#[test]
+fn alarm() {
+    type S = ParkDualTaskSystem;
+    S::builder().workers(2).run(|| {
+        let mut a = S::alarm();
+        let r = a.ringer();
+        r.ring();
+        r.ring();
+        S::block_on(a.wait(None));
+        let far = || Some(now::<S>() + Duration::from_secs(3600));
+        for d in [300, 100, 200, 50, 400] {
+            let t = Instant::now();
+            S::block_on(a.wait(Some(now::<S>() + US(d))));
+            assert!(t.elapsed() >= US(d), "early");
+        }
+        // Given up after one poll: neither its time nor its waker counts.
+        {
+            let mut w = std::pin::pin!(a.wait(Some(now::<S>() + US(100))));
+            assert!(w.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        }
+        let t = Instant::now();
+        let r2 = r.clone();
+        let h = <S as SpawnableStackfulTaskSystem>::spawn(move || {
+            S::block_on(S::sleep(Duration::from_millis(20)));
+            r2.ring();
+        });
+        S::block_on(a.wait(far()));
+        assert!(t.elapsed() >= Duration::from_millis(20), "ended by a wait given up");
+        JoinHandleLike::join(h);
+        // Earlier than an entry left behind, and later.
+        let t = Instant::now();
+        S::block_on(a.wait(Some(now::<S>() + US(500))));
+        assert!(t.elapsed() >= US(500) && t.elapsed() < Duration::from_secs(5));
+    });
+}
+
+/// Rings from many threads, against waits with times: none is lost.
+#[test]
+fn rings_race_with_waits() {
+    type S = ParkDualTaskSystem;
+    let mut a = S::alarm();
+    let r = a.ringer();
+    let (sent, seen) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (s2, e2) = (sent.clone(), seen.clone());
+    const N: u32 = 3 * 3000;
+    drop(<S as StackfulBackgroundSystem>::background(move || {
+        let mut i = 0;
+        while e2.load(SeqCst) < N {
+            i += 1;
+            // Half without a time: only a ring gets it on.
+            S::block_on(a.wait((i % 2 == 0).then(|| now::<S>() + US(i % 7 * 10))));
+            e2.store(s2.load(SeqCst), SeqCst);
+        }
+    }));
+    let gate = Mutex::new(());
+    std::thread::scope(|sc| {
+        for k in 0..3 {
+            let (sent, seen, r, gate) = (&sent, &seen, r.clone(), &gate);
+            sc.spawn(move || {
+                for i in 0..3000 {
+                    let mine = sent.fetch_add(1, SeqCst) + 1;
+                    r.ring();
+                    if i % (k + 2) == 0 {
+                        let _g = gate.lock();
+                        until("a ring", || seen.load(SeqCst) >= mine);
+                    }
+                }
+            });
+        }
+    });
+    until("the last ring", || seen.load(SeqCst) == N);
+}
+
+/// A loop keeps its period, answers a ring, does not starve others while it
+/// is always due, and its drop waits for a run that waits and for the body.
+#[test]
+fn background_loop() {
+    use cmpth::BackgroundLoop;
+    type S = cmpth::ParkDualTaskSystem;
+    let (runs, in_run) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (r, i) = (Arc::clone(&runs), Arc::clone(&in_run));
+    let held = Arc::new(());
+    let h = Arc::clone(&held);
+    let rung = BackgroundLoop::<S>::start(None, move |_| {
+        let _ = &h;
+        i.store(1, SeqCst);
+        S::block_on(S::sleep(Duration::from_millis(2)));
+        i.store(0, SeqCst);
+        r.fetch_add(1, SeqCst);
+        None
+    });
+    let busy = BackgroundLoop::<S>::start(None, |now| Some(now));
+    busy.ring();
+    for n in 1..=20 {
+        rung.ring();
+        let t = Instant::now();
+        while runs.load(SeqCst) < n {
+            assert!(t.elapsed() < Duration::from_secs(10), "not run after a ring");
+            std::thread::yield_now();
+        }
+    }
+    rung.ring();
+    while in_run.load(SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    drop(rung);
+    assert_eq!(in_run.load(SeqCst), 0);
+    assert_eq!(Arc::strong_count(&held), 1);
+    drop(busy);
 }
 
 /// A stackful wait inside an async background task's poll suspends that

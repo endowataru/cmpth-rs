@@ -76,26 +76,6 @@ impl<D: DutyDomain> IdleDuties for D {
     fn wait_spin_ns() -> u64 {
         D::served().map_or(0, |r| r.wait_spin_ns())
     }
-
-    #[inline(always)]
-    fn park_timeout(timed: &mut bool) -> Option<Duration> {
-        D::served().and_then(|r| r.park_timeout(timed))
-    }
-
-    #[inline(always)]
-    fn idle_done(timed: &mut bool) {
-        match D::served() {
-            Some(r) => r.idle_done(timed),
-            None => *timed = false,
-        }
-    }
-
-    #[inline(always)]
-    fn release_timed() {
-        if let Some(r) = D::served() {
-            r.release_timed();
-        }
-    }
 }
 
 /// `cx` with [`retry`](IdleContext::retry) false, for a policy built on
@@ -260,7 +240,7 @@ impl<N: IdleConfig> IdlePolicy for SpinIdle<N> {
     }
 
     #[inline(always)]
-    fn shutdown<D: IdleDuties>(&self) {}
+    fn shutdown(&self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -314,9 +294,6 @@ pub trait ParkWait: Default + Send + Sync + 'static {
     /// returns allowed: the caller re-checks).
     fn wait(&self, epoch: &AtomicU32, seen: u32, finished: &AtomicBool);
 
-    /// [`wait`](Self::wait), returning after `timeout` at the latest.
-    fn wait_timeout(&self, epoch: &AtomicU32, seen: u32, finished: &AtomicBool, timeout: Duration);
-
     /// Called after `epoch` was bumped: wake one waiter.
     fn wake_one(&self, epoch: &AtomicU32);
 
@@ -334,12 +311,6 @@ impl ParkWait for FutexWait {
     fn wait(&self, epoch: &AtomicU32, seen: u32, finished: &AtomicBool) {
         if epoch.load(Ordering::SeqCst) == seen && !finished.load(Ordering::Acquire) {
             futex::wait(epoch, seen);
-        }
-    }
-
-    fn wait_timeout(&self, epoch: &AtomicU32, seen: u32, finished: &AtomicBool, timeout: Duration) {
-        if epoch.load(Ordering::SeqCst) == seen && !finished.load(Ordering::Acquire) {
-            futex::wait_timeout(epoch, seen, timeout);
         }
     }
 
@@ -366,13 +337,6 @@ impl ParkWait for CondvarWait {
         let mut g = self.lock.lock().unwrap();
         while epoch.load(Ordering::SeqCst) == seen && !finished.load(Ordering::Acquire) {
             g = self.cv.wait(g).unwrap();
-        }
-    }
-
-    fn wait_timeout(&self, epoch: &AtomicU32, seen: u32, finished: &AtomicBool, timeout: Duration) {
-        let g = self.lock.lock().unwrap();
-        if epoch.load(Ordering::SeqCst) == seen && !finished.load(Ordering::Acquire) {
-            drop(self.cv.wait_timeout(g, timeout).unwrap());
         }
     }
 
@@ -477,9 +441,6 @@ pub struct ParkEpisode {
     rounds: u32,
     /// `Some(epoch snapshot)` iff this worker is registered in `sleepers`.
     ticket: Option<u32>,
-    /// This worker keeps the duties' due times while parked
-    /// (`DutyRegistry::park_timeout`).
-    timed: bool,
 }
 
 impl<N: IdleConfig> ParkIdle<N> {
@@ -509,12 +470,9 @@ impl<N: IdleConfig> IdlePolicy for ParkIdle<N> {
     }
 
     #[inline]
-    fn work_found<C: IdleContext>(&self, ep: &mut ParkEpisode, cx: &C) {
-        if ep.ticket.is_some() || ep.rounds != 0 || ep.timed {
+    fn work_found<C: IdleContext>(&self, ep: &mut ParkEpisode, _cx: &C) {
+        if ep.ticket.is_some() || ep.rounds != 0 {
             self.unregister(ep);
-            if ep.timed {
-                cx.duty_idle_done(&mut ep.timed);
-            }
         }
     }
 
@@ -541,24 +499,18 @@ impl<N: IdleConfig> IdlePolicy for ParkIdle<N> {
                 }
             }
             Some(seen) => {
-                // The one worker that keeps the duties' deadlines while
-                // asleep wakes at the earliest (see `DutyRegistry::park_timeout`).
                 cx.parking();
-                match cx.duty_park_timeout(&mut ep.timed) {
-                    Some(t) => self.wait.wait_timeout(&self.epoch, seen, cx.finished(), t),
-                    None => self.wait.wait(&self.epoch, seen, cx.finished()),
-                }
+                self.wait.wait(&self.epoch, seen, cx.finished());
                 cx.woke();
                 self.unregister(ep);
             }
         }
     }
 
-    fn shutdown<D: IdleDuties>(&self) {
+    fn shutdown(&self) {
         fence(Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.wait.wake_all(&self.epoch);
-        D::release_timed();
     }
 }
 
@@ -786,7 +738,7 @@ impl<N: IdleConfig> IdlePolicy for SearchIdle<N> {
         }
     }
 
-    fn shutdown<D: IdleDuties>(&self) {
-        self.park.shutdown::<D>();
+    fn shutdown(&self) {
+        self.park.shutdown();
     }
 }

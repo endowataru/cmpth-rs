@@ -10,36 +10,20 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    BlockOnSystem, Duty, DutyBase, DutyClock, DutyLike, DutyService, DutySystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem, StackfulBuilder,
+    BlockOnSystem, duty_fn, DutyClock, DutyLike, DutyService, DutySystem, ParkDualTaskSystem, SpawnableStackfulTaskSystem, Spec, StackfulBuilder,
     StackfulInitSystem,
 };
 
 /// Counts its polls; `blocked` parties are blocked on it.
-struct Counted {
-    polls: Arc<AtomicU64>,
-    blocked: Arc<AtomicU32>,
-}
-
-impl DutyBase for Counted {
-    type Time = Instant;
-    const HAS_NUM_BLOCKED: bool = true;
-
-    fn num_blocked(&self) -> u32 {
-        self.blocked.load(Ordering::Relaxed)
-    }
-}
-
-impl Duty for Counted {
-    fn run(&self, _now: Instant) -> Option<Instant> {
-        self.polls.fetch_add(1, Ordering::Relaxed);
+fn counted(polls: &Arc<AtomicU64>, blocked: &Arc<AtomicU32>) -> <D as DutyService>::Handle {
+    let polls = Arc::clone(polls);
+    D::register(Spec { first: None, presumed: 0, blocked: Some(blocked.clone()) }, duty_fn(move |_| {
+        polls.fetch_add(1, Ordering::Relaxed);
         None
-    }
+    }))
 }
 
 type D = <ParkDualTaskSystem as DutySystem>::Duties;
-
-/// How long to wait for polls that must come, on however busy a machine.
-const POLLS_LIMIT: Duration = Duration::from_secs(10);
 
 #[test]
 fn duties() {
@@ -100,17 +84,16 @@ fn duties() {
     // here, no worker being idle).
     let m = Arc::new(AtomicU64::new(0));
     let blocked = Arc::new(AtomicU32::new(0));
-    let d = D::register(None, Counted { polls: Arc::clone(&m), blocked: Arc::clone(&blocked) });
+    let d = counted(&m, &blocked);
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(m.load(Ordering::Relaxed), 0, "polled with no one blocked");
     blocked.store(1, Ordering::Relaxed);
     // Seen when the keeper next looks; a request makes that now.
     cmpth::DutyHandleLike::request(&d, <D as DutyService>::Clock::now());
-    // (On a busy machine the keeper may lose its CPU for 10 ms at a time:
-    // no number of polls is sure to fit in a given time.)
+    // (No number of polls is sure to fit in a given time on a busy machine.)
     let t0 = Instant::now();
     while m.load(Ordering::Relaxed) < 10 {
-        assert!(t0.elapsed() < POLLS_LIMIT, "{} polls with one blocked", m.load(Ordering::Relaxed));
+        assert!(t0.elapsed() < Duration::from_secs(10), "not polled with one blocked");
         std::thread::sleep(Duration::from_millis(1));
     }
     blocked.store(0, Ordering::Relaxed);
@@ -162,24 +145,17 @@ fn duties() {
     let e = t0.elapsed();
     assert!(e < Duration::from_millis(100), "64 sleeps of 2 ms took {e:?}");
 
-    // All workers parked, one party blocked on a duty: a parked worker
-    // takes the timed role and keeps the duty's due times.  (How many of
-    // the polls it keeps depends on how late its timed wake-ups are: when
-    // one is over 1 ms late, as on a loaded machine, the keeper takes
-    // over.)
+    // All workers parked, one party blocked on a duty: it runs on.
     let blocked = Arc::new(AtomicU32::new(0));
-    let d = Arc::new(D::register(None, Counted { polls: Arc::new(AtomicU64::new(0)), blocked: Arc::clone(&blocked) }));
-    let d2 = Arc::clone(&d);
+    let polls = Arc::new(AtomicU64::new(0));
+    let p2 = Arc::clone(&polls);
+    let d = counted(&polls, &blocked);
     ParkDualTaskSystem::builder().workers(2).run(move || {
         blocked.store(1, Ordering::Relaxed);
         let t0 = Instant::now();
-        loop {
+        while p2.load(Ordering::Relaxed) < 25 {
+            assert!(t0.elapsed() < Duration::from_secs(10), "not run while all workers are parked");
             ParkDualTaskSystem::block_on(ParkDualTaskSystem::sleep(Duration::from_millis(5)));
-            let st = cmpth::DutyHandleLike::stats(&*d2);
-            if st.worker_polls > 0 && st.worker_polls + st.keeper_polls > 25 {
-                break;
-            }
-            assert!(t0.elapsed() < POLLS_LIMIT, "{st:?}");
         }
         blocked.store(0, Ordering::Relaxed);
     });

@@ -4,9 +4,15 @@
 //! Each system has one such pool, made at the first background task and
 //! kept for good: one worker on an OS thread of its own.  The operating
 //! system lets it proceed beside the program's workers, whatever they do.
-//! It is an ordinary worker but for two things: it sleeps until a task is
-//! woken, whatever the system's idle policy, and every switch goes back to
-//! its loop, so that each task gets its turn.
+//! It is an ordinary worker but for two things:
+//!
+//! * its loop ([`Sleeper::round`]) is also the backup runner of the
+//!   registry the system's workers serve ([`DutyDomain::served`]), so there
+//!   is one thread for both, and it sleeps in one place, until a task is
+//!   woken or a duty is due.  The system's idle policy does not matter;
+//! * every switch goes back to that loop, so that tasks that keep waking
+//!   each other do not hold up the duties.  (A long computation in one
+//!   does: it should yield now and then.)
 //!
 //! Only for systems on OS threads: the pool's worker blocks its thread,
 //! which under a nested system would be a worker of the system below.
@@ -14,12 +20,11 @@
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::os::OsSystem;
+use crate::resumable::common::duty::{now_ns, ns, DutyDomain, Sleeper};
 use crate::resumable::common::external_queue::{ExternalQueue, WakeHook};
-use crate::resumable::common::idle::futex;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::common::thread::JoinHandle;
 use crate::resumable::common::scheduler::{recursion_pool_threshold, Scheduler};
@@ -35,8 +40,7 @@ use crate::traits::{StackfulBackgroundSystem, StacklessBackgroundSystem, Stackle
 
 struct BackgroundPool<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>>> {
     sched: Arc<Scheduler<S>>,
-    /// Bumped whenever a task is woken.
-    wakes: AtomicU32,
+    sleeper: Sleeper,
 }
 
 impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> BackgroundPool<S> {
@@ -61,17 +65,14 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
             task_pool: S::Pool::new_pool(1, S::TASK_STACK_SIZE),
             async_task_pool: S::AsyncPool::new_pool(1, S::ASYNC_POOL_SIZE),
             recursion_pool: S::RecursionPool::new(1, recursion_pool_threshold::<S>()),
-            duty: Default::default(),
         });
-        let me: &'static Self = Box::leak(Box::new(BackgroundPool { sched, wakes: AtomicU32::new(0) }));
-        fn woken(w: *const ()) {
-            // SAFETY: a `&'static AtomicU32`, below.
-            let w = unsafe { &*(w as *const AtomicU32) };
-            w.fetch_add(1, Ordering::Release);
-            futex::wake(w, false);
+        let me: &'static Self = Box::leak(Box::new(BackgroundPool { sched, sleeper: Sleeper::default() }));
+        fn woken(s: *const ()) {
+            // SAFETY: a `&'static Sleeper`, below.
+            unsafe { &*(s as *const Sleeper) }.wake_by(0);
         }
-        // SAFETY: `wakes` is `'static` and `Sync`.
-        let hook = unsafe { WakeHook::new(&me.wakes as *const AtomicU32 as *const (), woken) };
+        // SAFETY: the sleeper is `'static` and `Sync`.
+        let hook = unsafe { WakeHook::new(&me.sleeper as *const Sleeper as *const (), woken) };
         ExternalQueue::<S>::set_background_hook(&me.sched.external_queue, hook);
         me.sched.workers[0].bind_scheduler(Arc::as_ptr(&me.sched));
         std::thread::Builder::new().name("cmpth-background".into()).spawn(move || me.work()).unwrap();
@@ -82,24 +83,39 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
     fn work(&'static self) -> ! {
         let wk = &self.sched.workers[0];
         S::worker_tls().set(wk as *const UltWorker<S> as *mut UltWorker<S>);
-        S::loop_for_ever(wk, |wk| Self::get().run(wk))
+        crate::resumable::common::duty::precise_sleeps();
+        if let Some(r) = <S::Duties as DutyDomain>::served() {
+            r.take_over(&self.sleeper);
+        }
+        S::loop_for_ever(wk, Self::rounds)
     }
 
     /// The worker's loop.
-    fn run(&self, wk: &UltWorker<S>) {
+    fn rounds(wk: &UltWorker<S>) {
+        let me = Self::get();
+        let duties = <S::Duties as DutyDomain>::served();
         loop {
-            // Read first: whoever wakes a task from here on changes it.
-            let seen = self.wakes.load(Ordering::Acquire);
-            loop {
-                // Tasks woken from outside go behind those that yielded, not
-                // ahead of them, so that each gets its turn.
-                while let Some(c) = ExternalQueue::<S>::background_pop(&self.sched.external_queue) {
-                    wk.defer(c.into());
-                }
-                let Some(c) = wk.try_pop() else { break };
-                c.run_on(wk);
+            me.sleeper.round(duties, || me.run_tasks(wk));
+        }
+    }
+
+    /// Run tasks for [`DutyOptions::background_turn`](crate::DutyOptions::background_turn);
+    /// whether some may be left.
+    fn run_tasks(&self, wk: &UltWorker<S>) -> bool {
+        let turn = ns(<S::Duties as DutyDomain>::registry().options().background_turn);
+        let mut since = None;
+        loop {
+            // Tasks woken from outside go behind those that yielded, not
+            // ahead of them, so that each gets its turn.
+            while let Some(c) = ExternalQueue::<S>::background_pop(&self.sched.external_queue) {
+                wk.defer(c.into());
             }
-            futex::wait(&self.wakes, seen);
+            let Some(c) = wk.try_pop() else { return false };
+            let since = *since.get_or_insert_with(now_ns);
+            c.run_on(wk);
+            if now_ns().saturating_sub(since) >= turn {
+                return true;
+            }
         }
     }
 }

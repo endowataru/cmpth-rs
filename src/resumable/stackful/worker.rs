@@ -190,9 +190,6 @@ where
 
     #[inline(always)]
     fn steal(&self) -> Steal<Self::Item> {
-        if self.wk.duty_seat {
-            return Steal::Empty;
-        }
         match LocalQueue::try_steal(self.wk) {
             Steal::Success(c) => Steal::Success(c.into()),
             Steal::Empty => Steal::Empty,
@@ -206,13 +203,7 @@ where
         if self.wk.background {
             return None;
         }
-        let sched = self.wk.shared();
-        if !self.wk.duty_seat {
-            if let Some(c) = ExternalQueue::try_pop(&sched.external_queue) {
-                return Some(c);
-            }
-        }
-        ExternalQueue::try_pop(&sched.duty.queue)
+        ExternalQueue::try_pop(&self.wk.shared().external_queue)
     }
 }
 

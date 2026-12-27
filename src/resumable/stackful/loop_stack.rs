@@ -94,7 +94,7 @@ where
     S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
     S::Desc: StackfulTaskDesc,
 {
-    let t = alloc_stack_task::<S>(wk, false, wk.external_queue());
+    let t = alloc_stack_task::<S>(wk, false);
     let top = align_down(t.as_desc().stack_top() as usize, 16) as *mut u8;
     wk.loop_task.set(t.into_raw());
     top

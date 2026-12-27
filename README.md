@@ -305,11 +305,11 @@ the examples do, not that way.
 - Swappable victim selection (`StealPolicy`), dispatch order
   (`DispatchPolicy`), scheduler observers (`SchedObserver`) and
   per-worker start/stop hooks (`WorkerHooks`: CPU pinning, background QoS)
-- Duties (`DutySystem`): polls that must run every so often, served by
-  idle workers or a keeper thread instead of busy ones
+- Duties (`DutySystem`): short polls that must run every so often, served
+  by idle workers or a backup thread instead of busy ones
 - Background tasks (`StackfulBackgroundSystem`,
   `StacklessBackgroundSystem`): tasks that proceed whatever the program's
-  own tasks do
+  own tasks do, with alarms (`AlarmLike`) to wait for a time or a ring
 - Pluggable task-descriptor pools (`SimplePool`, `ReturnPool`)
 - Wakers callable from external (non-worker) OS threads; plain OS threads
   can share the dual system's mutex and delegators

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    Duty, DutyBase, DutyDomain, DutyHandleLike, DutyOptions, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
+    duty_fn, DutyDomain, DutyHandleLike, DutyOptions, DutyRegistry, DutyService, SpawnableStackfulTaskSystem, Spec,
     StackfulBuilder, StackfulInitSystem, StdClock,
 };
 
@@ -32,22 +32,6 @@ struct SetFlag {
     blocked: AtomicU32,
 }
 
-impl DutyBase for SetFlag {
-    type Time = Instant;
-    const HAS_NUM_BLOCKED: bool = true;
-
-    fn num_blocked(&self) -> u32 {
-        self.blocked.load(Ordering::Relaxed)
-    }
-}
-
-impl Duty for SetFlag {
-    fn run(&self, _now: Instant) -> Option<Instant> {
-        self.flag.store(true, Ordering::Relaxed);
-        None
-    }
-}
-
 /// Counts a waiting task as blocked on `d` while it lives.
 struct Blocked<'a>(&'a SetFlag);
 
@@ -58,30 +42,29 @@ impl<'a> Blocked<'a> {
     }
 }
 
-/// A shared [`SetFlag`] as a duty.
-struct SharedWork(Arc<SetFlag>);
-
-impl DutyBase for SharedWork {
-    type Time = Instant;
-    const HAS_NUM_BLOCKED: bool = true;
-
-    fn num_blocked(&self) -> u32 {
-        self.0.num_blocked()
-    }
-}
-
-impl Duty for SharedWork {
-    fn run(&self, now: Instant) -> Option<Instant> {
-        self.0.run(now)
-    }
-}
-
 impl Drop for Blocked<'_> {
     fn drop(&mut self) {
         self.0.blocked.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
+struct Counter(Arc<SetFlag>);
+
+impl cmpth::Blocked for Counter {
+    fn blocked(&self) -> u32 {
+        self.0.blocked.load(Ordering::Relaxed)
+    }
+}
+
+/// A shared [`SetFlag`] as a duty.
+fn register(w: &Arc<SetFlag>) -> <SlowKeeperDuties as DutyService>::Handle {
+    let spec = Spec { first: None, presumed: 0, blocked: Some(Arc::new(Counter(Arc::clone(w)))) };
+    let w = Arc::clone(w);
+    SlowKeeperDuties::register(spec, duty_fn(move |_| {
+        w.flag.store(true, Ordering::Relaxed);
+        None
+    }))
+}
 pub struct Sys;
 cmpth::worker_tls_anchor!(Sys);
 cmpth::impl_with_defaults! {
@@ -96,7 +79,7 @@ fn yield_runs_ready_duties() {
     let f2 = Arc::clone(&flag);
     // Ready at once while a task waits.
     let work = Arc::new(SetFlag { flag: Arc::clone(&f2), blocked: AtomicU32::new(0) });
-    let d = <SlowKeeperDuties as DutyService>::register(None, SharedWork(Arc::clone(&work)));
+    let d = register(&work);
     let t0 = Instant::now();
     let d2 = Arc::clone(&work);
     Sys::builder().workers(2).run(move || {
@@ -154,7 +137,7 @@ fn self_waking_block_on_runs_ready_duties() {
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&flag);
     let work = Arc::new(SetFlag { flag: Arc::clone(&f2), blocked: AtomicU32::new(0) });
-    let d = <SlowKeeperDuties as DutyService>::register(None, SharedWork(Arc::clone(&work)));
+    let d = register(&work);
     let t0 = Instant::now();
     let d2 = Arc::clone(&work);
     Sys::builder().workers(2).run(move || {

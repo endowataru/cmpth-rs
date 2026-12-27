@@ -1,4 +1,4 @@
-//! A duty that reports who is blocked on it ([`cmpth::DutyBase::num_blocked`]):
+//! A duty that reports who is blocked on it ([`cmpth::Spec::blocked`]):
 //! while that is above 0 it runs without being requested, on the workers'
 //! yields or on the keeper; at 0 only when its poll says.
 
@@ -7,35 +7,22 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cmpth::{
-    Duty, DutyBase, DutyClock, DutyDomain, DutyHandleLike, DutyOptions, DutyRegistry, DutyService, SpawnableStackfulTaskSystem,
+    duty_fn, Duty, DutyClock, DutyDomain, DutyHandleLike, DutyOptions, DutyRegistry, DutyService, SpawnableStackfulTaskSystem, Spec,
     StackfulBuilder, StackfulInitSystem, StdClock,
 };
 
 /// Sets `flag` when polled while someone is blocked on it; never asks for
 /// a run of its own.
-struct FlagDuty {
-    blocked: Arc<AtomicU32>,
-    flag: Arc<AtomicBool>,
-    polls: Arc<AtomicU64>,
-}
-
-impl DutyBase for FlagDuty {
-    type Time = Instant;
-    const HAS_NUM_BLOCKED: bool = true;
-
-    fn num_blocked(&self) -> u32 {
-        self.blocked.load(Ordering::Relaxed)
-    }
-}
-
-impl Duty for FlagDuty {
-    fn run(&self, _now: Instant) -> Option<Instant> {
-        self.polls.fetch_add(1, Ordering::Relaxed);
-        if self.blocked.load(Ordering::Relaxed) != 0 {
-            self.flag.store(true, Ordering::Relaxed);
+fn flag_duty(blocked: &Arc<AtomicU32>, flag: &Arc<AtomicBool>, polls: &Arc<AtomicU64>) -> (Spec<Instant>, impl Duty<Time = Instant>) {
+    let spec = Spec { first: None, presumed: 0, blocked: Some(blocked.clone() as _) };
+    let (blocked, flag, polls) = (Arc::clone(blocked), Arc::clone(flag), Arc::clone(polls));
+    (spec, duty_fn(move |_| {
+        polls.fetch_add(1, Ordering::Relaxed);
+        if blocked.load(Ordering::Relaxed) != 0 {
+            flag.store(true, Ordering::Relaxed);
         }
         None
-    }
+    }))
 }
 
 static SLOW_KEEPER: DutyRegistry = DutyRegistry::new(DutyOptions {
@@ -65,10 +52,8 @@ fn yields_run_a_duty_with_blocked_parties() {
     let blocked = Arc::new(AtomicU32::new(0));
     let flag = Arc::new(AtomicBool::new(false));
     let polls = Arc::new(AtomicU64::new(0));
-    let d = SlowKeeperDuties::register(
-        None,
-        FlagDuty { blocked: Arc::clone(&blocked), flag: Arc::clone(&flag), polls: Arc::clone(&polls) },
-    );
+    let (spec, duty) = flag_duty(&blocked, &flag, &polls);
+    let d = SlowKeeperDuties::register(spec, duty);
     let t0 = Instant::now();
     Sys::builder().workers(2).run(move || {
         // No one blocked: never run (no request, no time named).
@@ -115,10 +100,8 @@ fn keeper_runs_a_duty_with_blocked_parties() {
     let blocked = Arc::new(AtomicU32::new(0));
     let flag = Arc::new(AtomicBool::new(false));
     let polls = Arc::new(AtomicU64::new(0));
-    let d = D::register(
-        None,
-        FlagDuty { blocked: Arc::clone(&blocked), flag: Arc::clone(&flag), polls: Arc::clone(&polls) },
-    );
+    let (spec, duty) = flag_duty(&blocked, &flag, &polls);
+    let d = D::register(spec, duty);
     // No workers at all: the keeper runs it once someone is blocked and it
     // is told so by a request.
     blocked.store(1, Ordering::Relaxed);
