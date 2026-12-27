@@ -61,7 +61,8 @@ macro_rules! worker_tls_anchor {
 /// and pass through unchanged.  A type the trait does not have is a
 /// compile error, and so is one given twice.  The type implementing the
 /// trait also needs [`worker_tls_anchor!`](crate::worker_tls_anchor)
-/// (not for [`ScopedConfig`](crate::ScopedConfig)).
+/// (not for [`ScopedConfig`](crate::ScopedConfig) and
+/// [`IdleConfig`](crate::IdleConfig)).
 ///
 /// The defaults:
 ///
@@ -81,6 +82,9 @@ macro_rules! worker_tls_anchor {
 /// | `Hooks` | [`NoHooks`](crate::NoHooks) | [`NoHooks`](crate::NoHooks) | [`NoHooks`](crate::NoHooks) | [`NoHooks`](crate::NoHooks) |
 /// | `ExternalQueue` | [`StealPathQueue`](crate::StealPathQueue) of `Desc` | [`StealPathQueue`](crate::StealPathQueue) of [`DualTaskDesc`](crate::DualTaskDesc) | [`StealPathQueue`](crate::StealPathQueue) of `Desc` | |
 /// | `PostConfig` | [`DefaultPostConfig`](crate::DefaultPostConfig) | [`DefaultPostConfig`](crate::DefaultPostConfig) | | |
+///
+/// [`IdleConfig`](crate::IdleConfig): `Wait` is [`FutexWait`](crate::FutexWait),
+/// `Cap` is [`GoCap`](crate::GoCap).
 ///
 /// The type implementing the trait must not be generic (as for
 /// `worker_tls_anchor!`).
@@ -119,6 +123,9 @@ macro_rules! impl_with_defaults {
     (impl UltAsyncConfig for $t:ty { $($b:tt)* }) => { $crate::impl_with_defaults!(@async [UltAsyncConfig] $t; $($b)*); };
     (impl cmpth::ScopedConfig for $t:ty { $($b:tt)* }) => { $crate::impl_with_defaults!(@scoped [$crate::ScopedConfig] $t; $($b)*); };
     (impl ScopedConfig for $t:ty { $($b:tt)* }) => { $crate::impl_with_defaults!(@scoped [ScopedConfig] $t; $($b)*); };
+
+    (impl cmpth::IdleConfig for $t:ty { $($b:tt)* }) => { $crate::impl_with_defaults!(@idle [$crate::IdleConfig] $t; $($b)*); };
+    (impl IdleConfig for $t:ty { $($b:tt)* }) => { $crate::impl_with_defaults!(@idle [IdleConfig] $t; $($b)*); };
 
     // --- the defaults, per trait -----------------------------------------
 
@@ -191,6 +198,15 @@ macro_rules! impl_with_defaults {
         }
     };
 
+    (@idle [$($tr:tt)*] $t:ty; $($b:tt)*) => {
+        $crate::impl_with_defaults!(@check IdleConfig; $($b)*);
+        impl $($tr)* for $t {
+            $($b)*
+            $crate::impl_with_defaults!(@or Wait [$($b)*] type Wait = $crate::FutexWait;);
+            $crate::impl_with_defaults!(@or Cap [$($b)*] type Cap = $crate::GoCap;);
+        }
+    };
+
     // --- which types each trait has --------------------------------------
 
     (@has UltConfig Base) => {};
@@ -237,6 +253,8 @@ macro_rules! impl_with_defaults {
     (@has ScopedConfig Duties) => {};
     (@has ScopedConfig Observe) => {};
     (@has ScopedConfig Hooks) => {};
+    (@has IdleConfig Wait) => {};
+    (@has IdleConfig Cap) => {};
     (@has $tr:ident $k:ident) => {
         compile_error!(concat!("impl_with_defaults!: `", stringify!($tr), "` has no associated type `", stringify!($k), "`"));
     };
@@ -275,6 +293,8 @@ macro_rules! impl_with_defaults {
     (@or Hooks [type Hooks = $v:ty; $($r:tt)*] $($d:tt)*) => {};
     (@or ExternalQueue [type ExternalQueue = $v:ty; $($r:tt)*] $($d:tt)*) => {};
     (@or PostConfig [type PostConfig = $v:ty; $($r:tt)*] $($d:tt)*) => {};
+    (@or Wait [type Wait = $v:ty; $($r:tt)*] $($d:tt)*) => {};
+    (@or Cap [type Cap = $v:ty; $($r:tt)*] $($d:tt)*) => {};
     (@or $k:ident [type $o:ident = $v:ty; $($r:tt)*] $($d:tt)*) => {
         $crate::impl_with_defaults!(@or $k [$($r)*] $($d)*);
     };
@@ -285,6 +305,6 @@ macro_rules! impl_with_defaults {
     (@or $k:ident [$($r:tt)*] $($d:tt)*) => {};
 
     ($($other:tt)*) => {
-        compile_error!("impl_with_defaults!: expected `impl Trait for Type { ... }` with Trait one of UltConfig, UltDualConfig, UltAsyncConfig, ScopedConfig");
+        compile_error!("impl_with_defaults!: expected `impl Trait for Type { ... }` with Trait one of UltConfig, UltDualConfig, UltAsyncConfig, ScopedConfig, IdleConfig");
     };
 }

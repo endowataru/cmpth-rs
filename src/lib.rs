@@ -110,13 +110,22 @@ impl_with_defaults! {
 pub type ParkDualTaskSystem = UltDualSystem<ParkDualMarker>;
 
 #[doc(hidden)]
+pub struct HalfSearch;
+
+impl_with_defaults! {
+    impl IdleConfig for HalfSearch {
+        type Cap = HalfCap;
+    }
+}
+
+#[doc(hidden)]
 pub struct ParkHalfDualMarker;
 
 worker_tls_anchor!(ParkHalfDualMarker);
 
 impl_with_defaults! {
     impl UltDualConfig for ParkHalfDualMarker {
-        type Idle = SearchIdle<HalfCap>;
+        type Idle = SearchIdle<HalfSearch>;
     }
 }
 
