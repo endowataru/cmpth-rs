@@ -30,6 +30,13 @@ pub trait DelegatorConsumer<S: SuspendableSystem>: Send + 'static {
     /// One call's output.
     type Response: Send;
 
+    /// Where the callers themselves run the requests
+    /// ([`CombiningDelegator`](crate::CombiningDelegator)): how many of the
+    /// others' requests one caller runs before it hands that role to the
+    /// next queued caller; 0 for no bound.  A bound limits how long a call
+    /// can take while others keep coming, at the cost of the hand-overs.
+    const HOLDER_BOUND: usize = 0;
+
     /// Run `req` (called by whoever holds the delegator).  Either finish
     /// it now with `Poll::Ready`, or take the caller's completion with
     /// [`CallCx::defer`] and return `Poll::Pending`; the caller then sleeps

@@ -8,6 +8,18 @@ without a deprecation cycle (see README "Status").
 
 ## [Unreleased]
 
+### Breaking
+
+- `CombiningDelegator` takes its bound from the consumer, which knows what a
+  request costs: `DelegatorConsumer::HOLDER_BOUND` (default 0, no bound, as
+  before).  `CombiningConfig`, `DefaultCombining` and the delegator's third
+  type parameter are gone.  Code that names neither needs no change;
+  otherwise move `const BOUND: usize = N;` from the config to
+  `const HOLDER_BOUND: usize = N;` in the `impl DelegatorConsumer`, and
+  write `CombiningDelegator<S, C>` for `CombiningDelegator<S, C, K>`.
+  `FnConsumer` has no bound; a bounded delegator needs a consumer of its
+  own.
+
 ### Added
 
 - **More of the scheduler's numbers can be set**, with the previous values
