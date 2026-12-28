@@ -123,8 +123,9 @@ where
 }
 
 /// Suspend the current task and run `plan`'s loop on the current worker;
-/// `publish` gets the suspended task.  Returns when it is resumed.
-pub(crate) fn start_loop<S, F>(wk: &UltWorker<S>, plan: LoopPlan<S>, publish: F)
+/// `publish` gets the suspended task.  Returns when it is resumed, with the
+/// worker it is on then.
+pub(crate) fn start_loop<S, F>(wk: &UltWorker<S>, plan: LoopPlan<S>, publish: F) -> &UltWorker<S>
 where
     S: StackfulSchedulerSystem + WorkerSystem<Worker = UltWorker<S>>,
     S::Desc: StackfulTaskDesc,
@@ -141,7 +142,7 @@ where
             publish(wk, prev);
             run_loop(wk)
         })
-    };
+    }
 }
 
 /// A pseudo-descriptor for the calling OS thread's own stack.

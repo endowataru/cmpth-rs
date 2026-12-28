@@ -89,6 +89,7 @@ fn defaults_and_overrides() {
     same::<<Dual as UltDualConfig>::Base, cmpth::DefaultDualTaskSystem>();
     same::<<Dual as UltDualConfig>::RunQueue, HybridRunQueue<SuspendedTaskToken<DualTaskDesc<UltDualSystem<Dual>>>>>();
     same::<<Dual as UltDualConfig>::Idle, SpinIdle>();
+    same::<<Dual as UltDualConfig>::Threads, cmpth::FixedThreads>();
     same::<<Dual as UltDualConfig>::Steal, cmpth::RandomSteal>();
     same::<<Dual as UltDualConfig>::ExternalQueue, cmpth::StealPathQueue<DualTaskDesc<UltDualSystem<Dual>>>>();
     assert_eq!(<Dual as UltDualConfig>::ASYNC_POOL_SIZE, 512);

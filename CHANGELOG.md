@@ -116,6 +116,15 @@ without a deprecation cycle (see README "Status").
       `PeriodicDuty<S::Duties>`, and `DutyToucher` by `PeriodicToucher`.
     - `DutyRegistry::duty` / `on_demand`, replaced by
       `DutyRegistry::register`.
+- **A task can keep its base thread while it waits**
+  (`StackfulBlockingSystem`), for code in the middle of something that
+  belongs to its thread, such as a callback of a C library that holds a
+  lock.  A dual system on `OsSystem` opts in with
+  `type Threads = SwitchingThreads` in its `UltDualConfig`; the default,
+  `FixedThreads`, leaves all of it out.  `blocking(f)`: `f` blocks the thread, and
+  the worker goes on on another one.  `elsewhere(f)`: `f` runs as another
+  task while the caller stands still on its thread, where nothing else
+  runs meanwhile.
 - **In a dual system, an async task's poll may use stackful operations**
   (`spawn`, `join`, `yield_now`, `parallel_call`, `block_on`, blocking
   locks).  The poll is suspended and resumed like a ULT, on any worker,

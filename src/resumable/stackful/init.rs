@@ -76,7 +76,8 @@ use crate::resumable::common::desc::{RunningTaskToken, SuspendedTaskToken};
 use crate::resumable::common::external_queue::ExternalQueue;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::common::scheduler::{recursion_pool_threshold, worker_idle_loop, worker_loop, Scheduler};
-use crate::resumable::stackful::loop_stack::{loop_on_task, start_loop, thread_desc, LoopPlan};
+use crate::resumable::stackful::loop_stack::{start_loop, thread_desc, LoopPlan};
+use crate::resumable::common::threads::ThreadPolicy;
 use crate::resumable::common::worker_core::PoolCore;
 use crate::resumable::common::system::WorkerSystem;
 use crate::resumable::common::thread::JoinHandle;
@@ -174,6 +175,7 @@ where
         task_pool: S::Pool::new_pool(num_workers, stack_size),
         async_task_pool: S::AsyncPool::new_pool(num_workers, S::ASYNC_POOL_SIZE),
         recursion_pool: S::RecursionPool::new(num_workers, recursion_pool_threshold::<S>()),
+        threads: Default::default(),
     });
     for w in shared.workers.iter() {
         w.bind_scheduler(Arc::as_ptr(&shared));
@@ -201,6 +203,7 @@ where
         RunningTaskToken::from_raw(&state.caller_desc as *const S::Desc as *mut S::Desc)
     };
     wk0.set_cur_task(caller_task);
+    S::Threads::start(wk0);
 
     // Start worker OS threads 1..num_workers — identical to `run`'s own
     // worker startup.
@@ -208,8 +211,12 @@ where
         .map(|i| {
             let shared = Arc::clone(&shared);
             S::Base::spawn(move || {
-                let run_loop = if S::POLLS_MAY_SUSPEND { loop_on_task } else { worker_idle_loop };
-                worker_loop(&shared.workers[i], run_loop)
+                let wk = &shared.workers[i];
+                if S::POLLS_MAY_SUSPEND {
+                    S::Threads::run_worker(wk)
+                } else {
+                    worker_loop(wk, worker_idle_loop)
+                }
             })
         })
         .collect();
@@ -218,6 +225,7 @@ where
     let shared3 = Arc::clone(&shared);
     // What follows the loop, on whichever stack it ends (see `loop_stack`).
     let end = Box::new(move |wk: &UltWorker<S>| {
+        S::Threads::finish(wk);
         wk.hooks_slot().stop(&shared3.pool.hooks);
 
         // Join the other workers' OS threads — mirrors C++

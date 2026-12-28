@@ -22,6 +22,8 @@ use crate::resumable::common::worker_core::WorkerCore;
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::common::scheduler::{recursion_pool_threshold, Scheduler};
 use crate::resumable::common::system::{PoolSystem, WorkerSystem};
+use crate::resumable::common::duty::{DutyRegistry, PoolId};
+use crate::resumable::common::threads::ThreadPolicy;
 use crate::resumable::stackful::loop_stack::LoopPlan;
 use crate::resumable::common::desc::{RunningTaskToken, SuspendedTaskToken, TaskDescAlloc};
 
@@ -136,6 +138,17 @@ pub trait LocalQueue<S: WorkerSystem> {
     /// A task's `yield_now` just resumed on this worker (see
     /// `WorkerCore::after_yield`).
     fn after_yield(&self) {}
+
+    /// An idle worker of the pool `_by` runs `duties` (see
+    /// [`ThreadPolicy::run_idle`]).
+    #[doc(hidden)]
+    #[inline(always)]
+    fn run_idle(duties: &DutyRegistry, _by: PoolId)
+    where
+        Self: Sized,
+    {
+        duties.run_idle();
+    }
 
     /// Try to steal one task from another worker. `Steal::Retry` means some
     /// victim had work but it could not be taken right now — distinct from
@@ -311,12 +324,14 @@ pub struct UltWorker<S: WorkerSystem + PoolSystem> {
     /// The task on whose stack the scheduler loop runs, if it can leave it.
     pub(crate) loop_task: Cell<*mut S::Desc>,
     pub(crate) loop_plan: Cell<Option<LoopPlan<S>>>,
+    pub(crate) threads: <S::Threads as ThreadPolicy<S>>::Local,
     /// The background pool's worker (`common::background`): it goes back to
     /// its loop, which also runs the duties, at every switch.
     pub(crate) background: bool,
 }
 
-// `Cell` fields are only accessed by the owning base thread; `deque` is
+// `Cell` fields are only accessed by the base thread that runs the worker (one
+// at a time; `ThreadPolicy` synchronizes a change); `deque` is
 // internally synchronized; `shared` is
 // read-only after init. None of this (nor the inherent methods below)
 // touches dispatch, so `WorkerSystem` is
@@ -337,6 +352,7 @@ impl<S: WorkerSystem + PoolSystem> UltWorker<S> {
             polls_moved: AtomicU32::new(0),
             loop_task: Cell::new(ptr::null_mut()),
             loop_plan: Cell::new(None),
+            threads: Default::default(),
             background: false,
         }
     }
@@ -560,6 +576,11 @@ impl<S: WorkerSystem + PoolSystem> LocalQueue<S> for UltWorker<S> {
     #[inline]
     fn try_pop(&self) -> Option<S::SuspendedToken> {
         self.core.try_pop()
+    }
+
+    #[inline(always)]
+    fn run_idle(duties: &DutyRegistry, by: PoolId) {
+        S::Threads::run_idle(duties, by);
     }
 
     #[inline]

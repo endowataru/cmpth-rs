@@ -81,6 +81,7 @@ macro_rules! worker_tls_anchor {
 /// | `Observe` | [`NoObserver`](crate::NoObserver) | [`NoObserver`](crate::NoObserver) | [`NoObserver`](crate::NoObserver) | [`NoObserver`](crate::NoObserver) |
 /// | `Hooks` | [`NoHooks`](crate::NoHooks) | [`NoHooks`](crate::NoHooks) | [`NoHooks`](crate::NoHooks) | [`NoHooks`](crate::NoHooks) |
 /// | `ExternalQueue` | [`StealPathQueue`](crate::StealPathQueue) of `Desc` | [`StealPathQueue`](crate::StealPathQueue) of [`DualTaskDesc`](crate::DualTaskDesc) | [`StealPathQueue`](crate::StealPathQueue) of `Desc` | |
+/// | `Threads` | | [`FixedThreads`](crate::FixedThreads) | | |
 /// | `PostConfig` | [`DefaultPostConfig`](crate::DefaultPostConfig) | [`DefaultPostConfig`](crate::DefaultPostConfig) | | |
 ///
 /// [`IdleConfig`](crate::IdleConfig): `Wait` is [`FutexWait`](crate::FutexWait),
@@ -165,6 +166,7 @@ macro_rules! impl_with_defaults {
             $crate::impl_with_defaults!(@or Observe [$($b)*] type Observe = $crate::NoObserver;);
             $crate::impl_with_defaults!(@or Hooks [$($b)*] type Hooks = $crate::NoHooks;);
             $crate::impl_with_defaults!(@or ExternalQueue [$($b)*] type ExternalQueue = $crate::StealPathQueue<$crate::DualTaskDesc<$crate::UltDualSystem<Self>>>;);
+            $crate::impl_with_defaults!(@or Threads [$($b)*] type Threads = $crate::FixedThreads;);
             $crate::impl_with_defaults!(@or PostConfig [$($b)*] type PostConfig = $crate::DefaultPostConfig;);
         }
     };
@@ -235,6 +237,7 @@ macro_rules! impl_with_defaults {
     (@has UltDualConfig Observe) => {};
     (@has UltDualConfig Hooks) => {};
     (@has UltDualConfig ExternalQueue) => {};
+    (@has UltDualConfig Threads) => {};
     (@has UltDualConfig PostConfig) => {};
     (@has UltAsyncConfig Base) => {};
     (@has UltAsyncConfig Desc) => {};
@@ -292,6 +295,7 @@ macro_rules! impl_with_defaults {
     (@or Observe [type Observe = $v:ty; $($r:tt)*] $($d:tt)*) => {};
     (@or Hooks [type Hooks = $v:ty; $($r:tt)*] $($d:tt)*) => {};
     (@or ExternalQueue [type ExternalQueue = $v:ty; $($r:tt)*] $($d:tt)*) => {};
+    (@or Threads [type Threads = $v:ty; $($r:tt)*] $($d:tt)*) => {};
     (@or PostConfig [type PostConfig = $v:ty; $($r:tt)*] $($d:tt)*) => {};
     (@or Wait [type Wait = $v:ty; $($r:tt)*] $($d:tt)*) => {};
     (@or Cap [type Cap = $v:ty; $($r:tt)*] $($d:tt)*) => {};

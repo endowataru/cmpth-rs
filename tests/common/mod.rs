@@ -65,3 +65,22 @@ pub fn fib<S: SpawnableStackfulTaskSystem>(n: u64) -> u64 {
     let b = fib::<S>(n - 2);
     JoinHandleLike::join(h) + b
 }
+
+// --- A lock's view of its thread ---------------------------------------------
+
+thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
+/// Enter a section that belongs to the calling thread; how many are open on
+/// it already.  Not inlined: a task may have changed its thread.
+#[allow(dead_code)]
+#[inline(never)]
+pub fn enter() -> u32 {
+    DEPTH.with(|d| d.replace(d.get() + 1))
+}
+
+/// Leave it.
+#[allow(dead_code)]
+#[inline(never)]
+pub fn leave() {
+    DEPTH.with(|d| d.set(d.get() - 1));
+}

@@ -11,6 +11,7 @@ use crate::resumable::common::duty::DutyDomain;
 pub use crate::traits::component::idle::{IdleContext, IdleDuties, IdlePolicy};
 use crate::resumable::common::observe::SchedObserver;
 use crate::resumable::common::system::WorkerSystem;
+use crate::resumable::common::worker::LocalQueue;
 use crate::traits::stackful::SpawnableStackfulTaskSystem;
 
 /// The context the worker loop gives its idle policy: the system's duties
@@ -91,7 +92,9 @@ impl<S: WorkerSystem> IdleContext for IdleCx<'_, S> {
     #[inline(always)]
     fn run_duties(&self) {
         self.watch.begin();
-        S::Duties::run_idle();
+        if let Some(r) = S::Duties::served() {
+            S::Worker::run_idle(r, self.finished);
+        }
     }
 
     #[inline(always)]

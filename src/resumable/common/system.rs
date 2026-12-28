@@ -18,6 +18,7 @@ use crate::resumable::common::steal::StealPolicy;
 use crate::resumable::common::dispatch::DispatchPolicy;
 use crate::resumable::common::observe::SchedObserver;
 use crate::resumable::common::duty::DutyDomain;
+use crate::resumable::common::threads::ThreadPolicy;
 use crate::resumable::common::worker::{LocalQueue, UltWorker, WorkerOps};
 
 /// Storage-related subset of [`SchedulerSystem`]: the descriptor type and
@@ -63,6 +64,17 @@ pub trait PoolSystem: Sized + Send + Sync + 'static {
     /// Whether a `spawn_async` task's poll may suspend the stack it runs on:
     /// true if the system also has stackful operations (dual).
     const POLLS_MAY_SUSPEND: bool = false;
+
+    /// Whether workers can change their base threads.
+    type Threads: ThreadPolicy<Self>
+    where
+        Self: WorkerSystem;
+
+    /// Threads a pool starts with beyond its workers', if those can change
+    /// theirs ([`SwitchingThreads`](crate::SwitchingThreads)).  Further ones
+    /// start when needed, which a task halfway through the C library's
+    /// allocator cannot wait for.
+    const SPARE_THREADS: usize = 0;
 
     /// Run `body`, a scheduler loop that never returns, on the calling
     /// thread for `wk`: on a stack it can leave, if polls may suspend it.

@@ -15,6 +15,7 @@ use crate::traits::stackful::{NestableSystem, SpawnableStackfulTaskSystem};
 use crate::resumable::common::deque::WorkerRunQueue;
 use crate::resumable::common::lookup::CurrentLookup;
 use crate::resumable::common::system::{PoolSystem, SchedulerSystem, WorkerSystem};
+use crate::resumable::common::threads::FixedThreads;
 use crate::resumable::common::worker::{UltWorker, WorkerOps};
 use crate::resumable::stackless::desc::AsyncTaskDesc;
 use crate::traits::scoped::ScopedStacklessTaskSystem;
@@ -384,6 +385,7 @@ impl<M: UltAsyncConfig> crate::traits::DutySystem for UltAsyncSystem<M> {
 impl<M: UltAsyncConfig> PoolSystem for UltAsyncSystem<M> {
     type Desc  = M::Desc;
     type ExternalQueue = <M as UltAsyncConfig>::ExternalQueue;
+    type Threads = FixedThreads where Self: WorkerSystem;
     // Never actually allocated through: this flavor has no `spawn`, only
     // `spawn_async` (which goes through AsyncPool below). SimplePool is the
     // cheapest DescPool to instantiate for a type that's never used.

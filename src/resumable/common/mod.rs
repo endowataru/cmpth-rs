@@ -18,6 +18,7 @@ pub mod steal;
 pub mod sync;
 pub mod system;
 pub mod thread;
+pub mod threads;
 pub mod waker;
 pub mod worker;
 pub mod worker_core;

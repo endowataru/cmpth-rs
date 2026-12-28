@@ -10,7 +10,9 @@ use crate::resumable::common::desc::SuspendedTaskToken;
 use crate::resumable::common::lookup::CurrentLookup;
 use crate::resumable::common::stack::StackAlloc;
 use crate::resumable::common::system::{PoolSystem, WorkerSystem};
+use crate::resumable::common::threads::ThreadPolicy;
 use crate::resumable::common::worker::UltWorker;
+use crate::resumable::stackful::carrier::KeepThread;
 use crate::resumable::dual::desc::DualTaskDesc;
 use crate::traits::stackful::{
     BlockOnSystem, ContextPolicy, DelegationSystem, NestableSystem, StackfulSyncSystem,
@@ -53,6 +55,7 @@ use crate::traits::{TlsSlot, WorkerTlsAnchor};
 ///     type Observe = cmpth::NoObserver;
 ///     type Hooks = cmpth::NoHooks;
 ///     type ExternalQueue = cmpth::StealPathQueue<cmpth::DualTaskDesc<cmpth::UltDualSystem<Self>>>;
+///     type Threads = cmpth::FixedThreads;
 ///     type PostConfig = cmpth::DefaultPostConfig;
 /// }
 ///
@@ -106,6 +109,14 @@ pub trait UltDualConfig: WorkerTlsAnchor + Sized + Send + Sync + 'static {
     where
         UltDualSystem<Self>: PoolSystem;
 
+    /// Whether workers can change their base threads, so that a task can
+    /// keep its own ([`StackfulBlockingSystem`](crate::StackfulBlockingSystem)):
+    /// [`SwitchingThreads`](crate::SwitchingThreads), or
+    /// [`FixedThreads`](crate::FixedThreads), which costs nothing.
+    type Threads: ThreadPolicy<UltDualSystem<Self>>
+    where
+        UltDualSystem<Self>: WorkerSystem + PoolSystem;
+
     /// How `post` chooses a delegator; see
     /// [`PostingSystem::PostConfig`](crate::traits::PostingSystem::PostConfig).
     type PostConfig: crate::traits::PostConfig;
@@ -127,6 +138,9 @@ pub trait UltDualConfig: WorkerTlsAnchor + Sized + Send + Sync + 'static {
     /// See [`SuspendableSystem::HANDOFF_YIELD_INTERVAL`].
     const HANDOFF_YIELD_INTERVAL: u32 = crate::traits::system::suspend::HANDOFF_YIELD_INTERVAL;
 
+    /// See [`PoolSystem::SPARE_THREADS`].
+    const SPARE_THREADS: usize = 0;
+
     /// Fixed slot size for the `spawn_async` descriptor pool.
     const ASYNC_POOL_SIZE: usize = 512;
 }
@@ -145,9 +159,11 @@ impl<M: UltDualConfig> PoolSystem for UltDualSystem<M> {
     const ASYNC_POOL_SIZE: usize = <M as UltDualConfig>::ASYNC_POOL_SIZE;
     const TASK_STACK_SIZE: usize = <M as UltDualConfig>::STACK_SIZE;
     const POLLS_MAY_SUSPEND: bool = true;
+    type Threads = <M as UltDualConfig>::Threads where Self: WorkerSystem;
+    const SPARE_THREADS: usize = <M as UltDualConfig>::SPARE_THREADS;
 
     fn loop_for_ever(wk: &UltWorker<Self>, body: fn(&UltWorker<Self>)) -> ! {
-        crate::resumable::stackful::loop_stack::loop_for_ever(wk, body)
+        M::Threads::run_for_ever(wk, body)
     }
 
     fn loop_as_guest(wk: &UltWorker<Self>, body: fn(&UltWorker<Self>)) {
@@ -221,6 +237,16 @@ impl<M: UltDualConfig> SpawnableStackfulTaskSystem for UltDualSystem<M> {
         T: Send + 'static,
     {
         crate::resumable::stackful::thread::spawn::<Self, T, F>(f)
+    }
+}
+
+impl<M: UltDualConfig<Threads: KeepThread<UltDualSystem<M>>>> crate::traits::StackfulBlockingSystem for UltDualSystem<M> {
+    fn blocking<R>(f: impl FnOnce() -> R) -> R {
+        M::Threads::blocking(f)
+    }
+
+    fn elsewhere<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+        M::Threads::elsewhere(f)
     }
 }
 

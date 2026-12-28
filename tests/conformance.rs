@@ -26,6 +26,16 @@ dual!(RandomPark, cmpth::RandomSteal, cmpth::ParkIdle);
 dual!(RandomSearch, cmpth::RandomSteal, cmpth::SearchIdle);
 dual!(RandomSweepPark, cmpth::RandomSweepSteal, cmpth::ParkIdle);
 
+/// Workers that can change their threads, asleep when idle.
+pub struct Switching;
+cmpth::worker_tls_anchor!(Switching);
+cmpth::impl_with_defaults! {
+    impl cmpth::UltDualConfig for Switching {
+        type Threads = cmpth::SwitchingThreads;
+        type Idle = cmpth::SearchIdle;
+    }
+}
+
 /// Steals at task switches too.
 pub struct StealOnSwitch;
 
@@ -91,6 +101,12 @@ fn steal_and_idle_policies() {
     full::<U<RandomPark>>();
     full::<U<RandomSearch>>();
     full::<U<RandomSweepPark>>();
+}
+
+#[test]
+fn switching_threads() {
+    full::<cmpth::UltDualSystem<Switching>>();
+    conformance::stackless::<cmpth::UltDualSystem<Switching>>(W);
 }
 
 #[test]
