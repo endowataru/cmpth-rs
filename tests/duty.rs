@@ -38,6 +38,9 @@ impl Duty for Counted {
 
 type D = <ParkDualTaskSystem as DutySystem>::Duties;
 
+/// How long to wait for polls that must come, on however busy a machine.
+const POLLS_LIMIT: Duration = Duration::from_secs(10);
+
 #[test]
 fn duties() {
     // Kept by the keeper alone: about one poll per period, 500 in 100 ms.
@@ -96,10 +99,14 @@ fn duties() {
     blocked.store(1, Ordering::Relaxed);
     // Seen when the keeper next looks; a request makes that now.
     cmpth::DutyHandleLike::request(&d, <D as DutyService>::Clock::now());
-    std::thread::sleep(Duration::from_millis(50));
+    // (On a busy machine the keeper may lose its CPU for 10 ms at a time:
+    // no number of polls is sure to fit in a given time.)
+    let t0 = Instant::now();
+    while m.load(Ordering::Relaxed) < 10 {
+        assert!(t0.elapsed() < POLLS_LIMIT, "{} polls with one blocked", m.load(Ordering::Relaxed));
+        std::thread::sleep(Duration::from_millis(1));
+    }
     blocked.store(0, Ordering::Relaxed);
-    let polls = m.load(Ordering::Relaxed);
-    assert!((10..=10_000_000).contains(&polls), "{polls} polls in 50 ms with one blocked");
     // A run that saw the blocked party may still poll after it left: a
     // loaded CI machine can stop its thread for milliseconds in between.
     std::thread::sleep(Duration::from_millis(50));
@@ -154,12 +161,20 @@ fn duties() {
     // one is over 1 ms late, as on a loaded machine, the keeper takes
     // over.)
     let blocked = Arc::new(AtomicU32::new(0));
-    let d = D::register(None, Counted { polls: Arc::new(AtomicU64::new(0)), blocked: Arc::clone(&blocked) });
+    let d = Arc::new(D::register(None, Counted { polls: Arc::new(AtomicU64::new(0)), blocked: Arc::clone(&blocked) }));
+    let d2 = Arc::clone(&d);
     ParkDualTaskSystem::builder().workers(2).run(move || {
         blocked.store(1, Ordering::Relaxed);
-        ParkDualTaskSystem::block_on(ParkDualTaskSystem::sleep(Duration::from_millis(50)));
+        let t0 = Instant::now();
+        loop {
+            ParkDualTaskSystem::block_on(ParkDualTaskSystem::sleep(Duration::from_millis(5)));
+            let st = cmpth::DutyHandleLike::stats(&*d2);
+            if st.worker_polls > 0 && st.worker_polls + st.keeper_polls > 25 {
+                break;
+            }
+            assert!(t0.elapsed() < POLLS_LIMIT, "{st:?}");
+        }
         blocked.store(0, Ordering::Relaxed);
     });
-    let st = cmpth::DutyHandleLike::stats(&d);
-    assert!(st.worker_polls > 0 && st.worker_polls + st.keeper_polls > 25, "{st:?}");
+    drop(d);
 }
