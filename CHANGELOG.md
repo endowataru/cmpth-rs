@@ -8,6 +8,25 @@ without a deprecation cycle (see README "Status").
 
 ## [Unreleased]
 
+### Added
+
+- **More of the scheduler's numbers can be set**, with the previous values
+  as defaults:
+  - `IdleConfig`, the last type parameter of `ParkIdle` and `SearchIdle`:
+    their counts and times.  Implement it on a marker type to change some
+    of them (`ParkIdle<FutexWait, MyIdle>`).
+  - `UltConfig::DEFERRED_YIELD_INTERVAL` and
+    `UltDualConfig::DEFERRED_YIELD_INTERVAL` (10 us): how often a worker
+    with only deferred tasks yields its base thread.
+  - `ScopedConfig::WAIT_DUTY_INTERVAL` (64): how often a task waiting for a
+    stolen branch runs the duties.
+  - `HANDOFF_YIELD_INTERVAL` of `UltConfig`, `UltDualConfig` and
+    `SuspendableSystem` (64): how often a `McsMutex` unlock that waits for
+    the next owner yields.
+  - `PostConsumer::IDLE_BACKOFF` (16) and `LOCK_SPINS` (64): how far the
+    polls of an idle `SlotPostDelegator` back off, and how long
+    `with_lock` spins before it yields.
+
 ### Changed
 
 - **Duties are three traits, and the scheduler decides who runs them
@@ -192,9 +211,6 @@ serve work that only polling can drive (61 commits since 0.4.0).
   `HalfCap`: half the workers, Tokio's; `FixedCap<N>`) and the others park
   at once.  A searcher spins for twice its average idle period when that
   is below 100 us; producers wake a sleeper only when nobody searches.
-  Their counts and times are the defaults of `IdleConfig`, the last type
-  parameter of each: implement it on a marker type to change some of them
-  (`ParkIdle<FutexWait, MyIdle>`).
 - `ParkDualTaskSystem` (`SearchIdle`) and `ParkHalfDualTaskSystem`
   (`SearchIdle<HalfCap>`): `DefaultDualTaskSystem` with parking workers.
 - **Steal policies** (`StealPolicy`): `SweepSteal` (every other worker
@@ -232,14 +248,6 @@ serve work that only polling can drive (61 commits since 0.4.0).
   takes a `CombiningConfig`; a nonzero `K::BOUND` makes the holder hand
   the lock to the next queued caller after serving that many requests of
   others (`DefaultCombining`: 0, no bound).
-- **More of the scheduler's numbers can be set**, with the previous values
-  as defaults: `UltConfig::DEFERRED_YIELD_INTERVAL` and
-  `UltDualConfig::DEFERRED_YIELD_INTERVAL` (10 us: how often a worker with
-  only deferred tasks yields its base thread),
-  `ScopedConfig::WAIT_DUTY_INTERVAL` (64: how often a task waiting for a
-  stolen branch runs the duties), and `HANDOFF_YIELD_INTERVAL` of
-  `UltConfig`, `UltDualConfig` and `SuspendableSystem` (64: how often a
-  `McsMutex` unlock that waits for the next owner yields).
 - Plain OS threads (not workers) can wait on `DualResumable`;
   `OsSuspendedThread` implements `StackfulResumable`, so the delegators
   also run on `OsSystem`.
@@ -271,9 +279,7 @@ serve work that only polling can drive (61 commits since 0.4.0).
   thread's own slot; the server polls every slot) or `QueuePostDelegator`
   (the first post after a serve lists the slot and asks for a poll; an
   idle delegator never polls).  `PostDelegatorOf<S, C>` names the pick;
-  `PostOptions` sets its latency and place; `PostConsumer::IDLE_BACKOFF`
-  and `LOCK_SPINS` how far an idle one's polls back off and how long
-  `with_lock` spins.
+  `PostOptions` sets its latency and place.
 - `MallocFrame`, a `StackAlloc` from the global allocator without guard
   pages, for stackless frames.
 - `bench/`: `ctxbench` (context primitives) and a microbenchmark of one
