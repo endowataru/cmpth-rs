@@ -28,10 +28,11 @@ use std::sync::{Arc, Mutex};
 use crossbeam_utils::CachePadded;
 
 use crate::os::OsSystem;
-use crate::resumable::common::duty::{now_ns, ns, DutyDomain, Role, Sleeper};
+use crate::resumable::common::duty::{now_ns, ns, DutyDomain, PoolId, Role, Sleeper};
 use crate::resumable::common::external_queue::{ExternalQueue, WakeHook};
 use crate::resumable::common::pool::{DescPool, DynamicPool};
 use crate::resumable::common::thread::JoinHandle;
+use crate::resumable::common::threads::ThreadPolicy;
 use crate::resumable::common::scheduler::{recursion_pool_threshold, Scheduler};
 use crate::resumable::common::system::{PoolSystem, RunnableItem, SchedulerSystem, WorkerSystem};
 use crate::resumable::common::worker::{LocalQueue, UltWorker};
@@ -112,6 +113,7 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
             task_pool: S::Pool::new_pool(1, S::TASK_STACK_SIZE),
             async_task_pool: S::AsyncPool::new_pool(1, S::ASYNC_POOL_SIZE),
             recursion_pool: S::RecursionPool::new(1, recursion_pool_threshold::<S>()),
+            threads: Default::default(),
         });
         let sleeper: &'static Sleeper = Box::leak(Box::<CachePadded<Sleeper>>::default());
         let role = Role::new(sleeper, <S::Duties as DutyDomain>::served(), Self::guest_turn);
@@ -147,16 +149,15 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
         let me = Self::get();
         let duties = <S::Duties as DutyDomain>::served();
         // Held when the thread starts, and when a poll left the loop.
-        me.leave_role(true);
+        me.end_turn(wk, true);
         loop {
             me.sleeper.round(duties, || {
-                if !me.role.take() {
+                if !S::Threads::take_reserved(wk) && !me.role.take() {
                     return false;
                 }
                 S::worker_tls().set(wk as *const UltWorker<S> as *mut UltWorker<S>);
                 let more = me.run_tasks(wk, Self::turn_end());
-                me.leave_role(false);
-                more
+                me.end_turn(wk, more)
             });
         }
     }
@@ -164,27 +165,42 @@ impl<S: SchedulerSystem + WorkerSystem<Worker = UltWorker<S>, Base = OsSystem>> 
     /// The pool's thread gives the role back.  Until it takes it again it is
     /// no worker: the duties it runs must not touch the queue of one that
     /// another thread may be playing.
-    fn leave_role(&self, more: bool) {
+    /// `more`: tasks may be left; returns the same.
+    fn end_turn(&self, wk: &UltWorker<S>, more: bool) -> bool {
+        S::Threads::settle(wk);
         S::worker_tls().set(std::ptr::null_mut());
+        if S::Threads::reserve_turn(wk) {
+            return true;
+        }
         self.role.give_back(more);
+        more
     }
 
     /// A turn of the worker on the thread of an idle worker, which holds
     /// the role.
-    fn guest_turn() {
+    fn guest_turn(by: PoolId) {
         let me = Self::get();
         let wk = &me.sched.workers[0];
         let slot = S::worker_tls();
         let old = slot.get();
-        slot.set(wk as *const UltWorker<S> as *mut UltWorker<S>);
-        me.until.store(Self::turn_end(), Ordering::Relaxed);
-        S::loop_as_guest(wk, |wk| {
-            let me = Self::get();
-            me.run_tasks(wk, me.until.load(Ordering::Relaxed));
+        // SAFETY: the worker of this system that the thread runs, if any.
+        let host = unsafe { old.as_ref() };
+        let mut more = false;
+        S::Threads::play(wk, host, by, || {
+            slot.set(wk as *const UltWorker<S> as *mut UltWorker<S>);
+            me.until.store(Self::turn_end(), Ordering::Relaxed);
+            S::loop_as_guest(wk, |wk| {
+                let me = Self::get();
+                me.run_tasks(wk, me.until.load(Ordering::Relaxed));
+            });
+            more = now_ns() >= me.until.load(Ordering::Relaxed);
+            slot.set(old);
         });
-        let more = now_ns() >= me.until.load(Ordering::Relaxed);
-        slot.set(old);
-        me.role.give_back(more);
+        if S::Threads::reserve_turn(wk) {
+            me.sleeper.wake_by(0);
+        } else {
+            me.role.give_back(more);
+        }
     }
 
     /// When a turn that starts now ends ([`DutyOptions::background_turn`](crate::DutyOptions::background_turn)).

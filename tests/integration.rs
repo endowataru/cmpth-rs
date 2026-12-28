@@ -726,6 +726,7 @@ struct ManualSystem;
 impl cmpth::PoolSystem for ManualSystem {
     type Desc  = DualTaskDesc<Self>;
     type ExternalQueue   = StealPathQueue<DualTaskDesc<Self>>;
+    type Threads         = cmpth::FixedThreads;
     type Pool            = ReturnPool<DualTaskDesc<Self>, HeapStack>;
     // Unused: ManualSystem never calls spawn_async.
     type AsyncPool       = cmpth::resumable::common::pool::SimplePool<DualTaskDesc<Self>>;
@@ -833,6 +834,7 @@ struct PollerSystem;
 impl cmpth::PoolSystem for PollerSystem {
     type Desc  = StackfulOnlyTaskDesc<Self>;
     type ExternalQueue   = PollerUltQueue<StackfulOnlyTaskDesc<Self>>;
+    type Threads         = cmpth::FixedThreads;
     type Pool            = ReturnPool<StackfulOnlyTaskDesc<Self>, HeapStack>;
     // Unused: PollerSystem never calls spawn_async.
     type AsyncPool       = cmpth::resumable::common::pool::SimplePool<StackfulOnlyTaskDesc<Self>>;

@@ -1,5 +1,6 @@
 //! Machinery only a genuinely stackful (real context-switch) system needs.
 
+pub(crate) mod carrier;
 pub mod context;
 pub mod desc;
 pub mod init;

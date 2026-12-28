@@ -8,6 +8,7 @@ use std::alloc::Layout;
 use crate::traits::common::TlsSlot;
 use crate::resumable::common::external_queue::ExternalQueue;
 use crate::resumable::common::system::{PoolSystem, SchedulerSystem, WorkerSystem};
+use crate::resumable::common::threads::ThreadPolicy;
 use crate::resumable::common::worker::{LocalQueue, UltWorker};
 use crate::resumable::common::worker_core::{idle_loop, PoolCore};
 
@@ -59,6 +60,7 @@ pub struct Scheduler<S: WorkerSystem + PoolSystem> {
     /// [`task_pool`](Self::task_pool)'s `TaskDesc`/stealing-specific
     /// construction, just the same fixed-slot free-list mechanism.
     pub(crate) recursion_pool: S::RecursionPool,
+    pub(crate) threads: <S::Threads as ThreadPolicy<S>>::Shared,
 }
 
 /// Threshold `S::RecursionPool` is configured with — reuses

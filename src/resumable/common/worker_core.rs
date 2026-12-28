@@ -82,7 +82,8 @@ pub struct WorkerCore<S: WorkerSystem> {
 }
 
 // SAFETY: `Cell` fields, `steal` and `dispatch` are only ever touched by the
-// owning base thread (a worker struct is pinned to one thread for its lifetime); `deque`
+// base thread that runs the worker (one at a time; `ThreadPolicy` synchronizes a
+// change); `deque`
 // is internally synchronized; `pool` is read-only after `bind`.
 unsafe impl<S: WorkerSystem> Send for WorkerCore<S> {}
 unsafe impl<S: WorkerSystem> Sync for WorkerCore<S> {}
@@ -109,7 +110,7 @@ impl<S: WorkerSystem> WorkerCore<S> {
     #[inline(never)]
     pub(crate) fn after_yield(&self) {
         if let Some(r) = <S::Duties as crate::resumable::common::duty::DutyDomain>::served() {
-            r.run_idle();
+            S::Worker::run_idle(r, &self.pool().finished);
         }
         if self.deque.has_ordinary() {
             self.os_yielded_at.set(0);

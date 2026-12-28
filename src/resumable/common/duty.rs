@@ -767,14 +767,18 @@ impl Sleeper {
     }
 }
 
+/// Names a pool: the address of its `finished`; null if not known.
+pub type PoolId = *const AtomicBool;
+
 /// The part of a background pool's worker, which one thread plays at a
 /// time: the pool's own, or an idle worker of the program for a turn.
 pub(crate) struct Role {
     taken: AtomicBool,
     /// Tasks may be waiting that no one is about to run.
     waiting: AtomicBool,
-    /// One turn, with the role held, which it gives back.
-    turn: fn(),
+    /// One turn, with the role held, which it gives back; an idle worker of
+    /// the given pool calls it.
+    turn: fn(PoolId),
     /// Whose idle workers may play it.
     home: Option<&'static DutyRegistry>,
     next: AtomicPtr<Role>,
@@ -783,7 +787,7 @@ pub(crate) struct Role {
 
 impl Role {
     /// Held at first, by the pool's thread.
-    pub(crate) fn new(own: &'static Sleeper, home: Option<&'static DutyRegistry>, turn: fn()) -> Role {
+    pub(crate) fn new(own: &'static Sleeper, home: Option<&'static DutyRegistry>, turn: fn(PoolId)) -> Role {
         Role { taken: AtomicBool::new(true), waiting: AtomicBool::new(false), turn, home, next: AtomicPtr::new(std::ptr::null_mut()), own }
     }
 
@@ -822,9 +826,9 @@ impl Role {
     }
 
     #[inline]
-    fn help(&self) {
+    fn help(&self, by: PoolId) {
         if self.waiting.load(Ordering::Relaxed) && !self.taken.load(Ordering::Relaxed) && self.take() {
-            (self.turn)();
+            (self.turn)(by);
         }
     }
 }
@@ -940,10 +944,22 @@ impl DutyRegistry {
     /// check alone made a one-worker fork-join fib 4.5 % slower.
     #[inline(never)]
     pub fn run_idle(&self) {
+        self.idle_round(std::ptr::null());
+    }
+
+    /// [`run_idle`](Self::run_idle) for a pool whose workers can change their
+    /// threads ([`SwitchingThreads`](crate::SwitchingThreads)).
+    #[inline(never)]
+    pub(crate) fn run_idle_by(&self, by: PoolId) {
+        self.idle_round(by);
+    }
+
+    #[inline(always)]
+    fn idle_round(&self, by: PoolId) {
         if self.active.load(Ordering::Relaxed) != 0 {
             self.idle_slow();
         }
-        self.each_role(Role::help);
+        self.each_role(|r| r.help(by));
     }
 
     #[cold]

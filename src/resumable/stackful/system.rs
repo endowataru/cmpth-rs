@@ -33,6 +33,7 @@ use crate::resumable::common::desc::{HasExternalQueue, SuspendedTaskToken, TaskD
 use crate::resumable::common::stack::StackAlloc;
 use crate::resumable::stackful::desc::StackfulTaskDesc;
 use crate::resumable::stackful::suspended::StackfulOnlyResumableCore;
+use crate::resumable::common::threads::FixedThreads;
 use crate::resumable::common::worker::UltWorker;
 
 // `StackfulTaskSystem` now lives in `crate::traits::stackful` — re-exported
@@ -408,6 +409,7 @@ pub trait UltConfig: WorkerTlsAnchor + Sized + Send + Sync + 'static {
 impl<M: UltConfig> PoolSystem for M {
     type Desc  = M::Desc;
     type ExternalQueue = <M as UltConfig>::ExternalQueue;
+    type Threads = FixedThreads where Self: WorkerSystem;
     type Pool          = crate::resumable::common::pool::ReturnPool<M::Desc, M::Alloc>;
     // Never actually allocated through: nothing calls spawn_async on a
     // stackful-only UltConfig system (StacklessTaskSystem's blanket
