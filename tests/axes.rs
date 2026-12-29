@@ -150,12 +150,14 @@ cmpth::impl_with_defaults! {
     }
 }
 
-/// Idle workers of `S` for 50 ms, then their share of `d`'s polls.
-fn idle_polls<S: StackfulInitSystem>(d: &cmpth::PeriodicDuty<PrivateDuties>) -> u64 {
+/// Idle workers of `S` for up to `limit`, but only until they polled `d`;
+/// then their share of its polls.
+fn idle_polls<S: StackfulInitSystem>(d: &Arc<cmpth::PeriodicDuty<PrivateDuties>>, limit: Duration) -> u64 {
     let before = d.stats().worker_polls;
-    S::builder().workers(3).run(|| {
+    let d2 = Arc::clone(d);
+    S::builder().workers(3).run(move || {
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_millis(50) {
+        while t0.elapsed() < limit && d2.stats().worker_polls == before {
             std::hint::spin_loop();
         }
     });
@@ -167,11 +169,12 @@ fn idle_workers_serve_their_own_registry() {
     let n = Arc::new(AtomicUsize::new(0));
     let n2 = Arc::clone(&n);
     // Long obligation period, so the keeper leaves it to idle workers.
-    let d = <PrivateDuties as cmpth::DutyService>::duty(Duration::from_micros(200), Duration::from_micros(200), move || {
+    let d = Arc::new(<PrivateDuties as cmpth::DutyService>::duty(Duration::from_micros(200), Duration::from_micros(200), move || {
         n2.fetch_add(1, Ordering::Relaxed);
         true
-    });
-    assert!(idle_polls::<ServesPrivate>(&d) > 0, "workers serving the registry never polled it");
-    assert_eq!(idle_polls::<ServesNone>(&d), 0, "workers serving no registry polled it");
+    }));
+    // (On a busy machine the idle workers may not run at all for 50 ms.)
+    assert!(idle_polls::<ServesPrivate>(&d, Duration::from_secs(10)) > 0, "workers serving the registry never polled it");
+    assert_eq!(idle_polls::<ServesNone>(&d, Duration::from_millis(50)), 0, "workers serving no registry polled it");
     assert!(n.load(Ordering::Relaxed) > 0);
 }
