@@ -47,7 +47,8 @@ fn duties() {
     // (Bounds are loose: on a loaded machine timers fire late.)
     let n = Arc::new(AtomicU64::new(0));
     let n2 = Arc::clone(&n);
-    let d = ParkDualTaskSystem::duty(Duration::from_micros(200), Duration::from_micros(200), move || {
+    let period = Duration::from_micros(200);
+    let d = ParkDualTaskSystem::duty(period, period, move || {
         n2.fetch_add(1, Ordering::Relaxed);
         true
     });
@@ -56,16 +57,22 @@ fn duties() {
     assert!((20..=600).contains(&polls), "{polls} polls in 100 ms at 200 us");
 
     // Touched more often than the period: `poll` does not run (the keeper
-    // still wakes, and finds the touch), but for a touch that comes late (a
-    // sleep of 20 us may take over 200 us).
+    // still wakes, and finds the touch), but for touches that come late: a
+    // sleep of 20 us takes milliseconds when the CPUs are busy, and the
+    // polls then due are counted.  (A touch may count as up to a quarter of
+    // a period older than it is.)
     let before = n.load(Ordering::Relaxed);
     let t0 = Instant::now();
+    let (mut last, mut late) = (t0, 0);
     while t0.elapsed() < Duration::from_millis(50) {
         d.touch();
         std::thread::sleep(Duration::from_micros(20));
+        let now = Instant::now();
+        late += ((now - last).as_nanos() / (period / 2).as_nanos()) as u64;
+        last = now;
     }
     let during = n.load(Ordering::Relaxed) - before;
-    assert!(during <= 25, "{during} polls while touched (250 untouched)");
+    assert!(during <= 25 + late, "{during} polls while touched (250 untouched), {late} from late touches");
 
     // Dropped: never polled again.
     drop(d);
